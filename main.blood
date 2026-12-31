@@ -5,6 +5,7 @@ namespace blood_dl
 
 const MAX_BYTES: u64 = 1_073_741_824
 const CHUNK: u64 = 10_485_760
+const USAGE: str = "usage: bld-dl https://URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [--version]   (https only)"
 const MAX_TOTAL: u64 = 8_589_934_592
 
 fn origin(base: str) -> str {
@@ -437,6 +438,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
     let list = false
     let nopage = false
     let resume = true
+    let info = ""
     let jobs: u64 = 8
     let i: u64 = 0
     while i < args.len() {
@@ -453,17 +455,32 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
             nopage = true
         } else if a == "--no-resume" {
             resume = false
+        } else if a == "--version" {
+            info = "bld-dl 0.0.6"
+        } else if a == "-h" || a == "--help" {
+            info = USAGE
+        } else if a.starts_with("-") && a.len() > 1 {
+            std.sys.Stdio.eprintln("bld-dl: unknown option ${a}\n${USAGE}")
+            return 2
         } else {
             url = a
         }
         i += 1
     }
+    if !info.is_empty() {
+        try {
+            std.sys.Stdio.write_out(std.bytes.of_str("${info}\n"))?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+        return 0
+    }
     if !url.starts_with("https://") {
-        std.sys.Stdio.eprintln("usage: bld-dl https://URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume]   (https only)")
+        std.sys.Stdio.eprintln(USAGE)
         return 2
     }
     try {
-        provide { std.tasks.PoolTasks, http.DnsLookup, Ipv4First, tls.Unaudited, http.Client.Live, http.Client.Redirects(http.RedirectConfig {}), http.Client.DefaultHeader("user-agent", "Mozilla/5.0 (X11; Linux x86_64) bld-dl/0.0.5") } {
+        provide { std.tasks.PoolTasks, http.DnsLookup, Ipv4First, tls.Unaudited, http.Client.Live, http.Client.Redirects(http.RedirectConfig {}), http.Client.DefaultHeader("user-agent", "Mozilla/5.0 (X11; Linux x86_64) bld-dl/0.0.6") } {
             if list {
                 let found = find_media(fetch(url)?.text()?)
                 for u in found {

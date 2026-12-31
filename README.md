@@ -2,7 +2,7 @@
 
 A fast, small downloader written in [Blood](https://github.com/anomalyco/blood). It is a **companion to yt-dlp, not a replacement**: it does the cases it supports (direct files, open HLS streams) faster and with less memory, and tells you to use yt-dlp for everything else.
 
-Status: **0.0.5, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
+Status: **0.0.6, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
 
 ## Install
 
@@ -22,6 +22,7 @@ bld-dl https://host/stream.m3u8 -j 4 -o v.ts    # choose parallelism (1-64, defa
 bld-dl https://host/page --list                 # print media URLs found in the page source
 bld-dl https://host/x.webm --no-page -o x.webm  # never scan an HTML page; exit 3 instead
 bld-dl https://host/big.mp4 --no-resume -o b.mp4 # ignore any partial download and start over
+bld-dl --version                                # print the version
 ```
 
 Large direct files and HLS streams are written to `FILE.part` and renamed to `FILE` only when complete, so a failed run never leaves a half file under the final name. For large direct files an interrupted run keeps `FILE.part` plus `FILE.part.state` (`TOTAL DONE`); running the same command again resumes from the last completed batch (`--no-resume` starts over). HLS is not resumed. Each chunk or segment is tried up to 3 times (1 s, then 3 s pause). When the server answers 429 or 503, bld-dl waits as long as its `Retry-After` header asks (default 5 s, at most 60 s) and says so. Large direct files are streamed to disk in 256 KiB pieces, so memory stays flat whatever the file size. Progress lines show the average speed, e.g. `bld-dl: 20 / 26 MiB, 8.1 MB/s`.

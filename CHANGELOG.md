@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.6 - 2026-12-31
+- New: `--version` and `-h`/`--help` (exit 0). Before, `--help` printed usage and exited 2.
+- Fix: unknown options (e.g. `--bogus`, `-x`) are refused with exit 2. Before, they were taken as the URL, so a typo silently changed which link was downloaded.
+- Measured, not changed: on a 27.9 MB direct file `-j 1/2/4/8/16` took 5.5/6.5/5.3/6.3/7.8 s (one run each) against curl 4.9-5.1 s. `-j` does not speed up files under 2 chunks; it matters for HLS.
+- Checked and not reproduced: a `dl` call inside `while read` loops did not eat the loop's stdin on direct links or YouTube links (3 runs). The two clipped IDs in the AI-microdrama run (`Incomplete YouTube ID`) came from the caller's loop, so callers should still use `</dev/null` for yt-dlp.
+- Smoke test: 20 checks (new: `--version`, `--help`, unknown option).
+
 ## 0.0.5 - 2026-12-31
 - Memory: large direct files are streamed. Each parallel range is read in 256 KiB pieces and written at its offset as it arrives (`write_at`), with no whole-chunk buffer. 372 MB file: peak RSS 17.5-17.9 MB (0.0.4: 244 MB before it aborted); 27.9 MB file: 14.6 MB at `-j 8` (0.0.4: 43.4 MB). Output byte-identical to curl.
 - Direct ranged downloads and HLS write to `NAME.part` and rename to `NAME` only on success; a failed run never leaves a half file under the final name.
