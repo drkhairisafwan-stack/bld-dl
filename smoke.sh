@@ -24,6 +24,11 @@ np || np || np; ok "--no-page refuses a page that has media links (rc 3)" $?
 $BDL http://example.com/a.mp4 2>/dev/null; [ $? = 2 ]; ok "http:// refused (rc 2)" $?
 $BDL https://example.com/ -o "$T/x" 2>/dev/null; [ $? = 3 ]; ok "page without media (rc 3)" $?
 $BDL https://example.com/nope.mp4 2>/dev/null; [ $? = 1 ]; ok "404 (rc 1)" $?
+OGG=https://download.blender.org/peach/trailer/trailer_1080p.ogg
+$BDL $OGG -o "$T/m.ogg" 2>/dev/null; curl -sL -o "$T/mc.ogg" $OGG; cmp -s "$T/m.ogg" "$T/mc.ogg" && [ ! -e "$T/m.ogg.part" ] && [ ! -e "$T/m.ogg.part.state" ]; ok "multi-chunk file identical to curl" $?
+curl -s -r 0-10485759 -o "$T/r.ogg.part" $OGG; echo "27873937 10485760" > "$T/r.ogg.part.state"
+$BDL $OGG -o "$T/r.ogg" 2>"$T/r.err"; grep -q resuming "$T/r.err" && cmp -s "$T/r.ogg" "$T/mc.ogg"; ok "resume from state file" $?
+$BDL https://example.com/nope.mp4 -o "$T/nf.mp4" 2>/dev/null; [ ! -e "$T/nf.mp4" ] && [ ! -e "$T/nf.mp4.part" ]; ok "failure leaves no final file" $?
 $BDL https://example.invalid/a.mp4 2>/dev/null; [ $? = 1 ]; ok "dns failure (rc 1)" $?
 $BDL https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4 -o /nonexistent/dir/x.mp4 2>/dev/null; [ $? = 1 ]; ok "unwritable output (rc 1)" $?
 echo "passed=$pass failed=$fail"; [ $fail = 0 ]

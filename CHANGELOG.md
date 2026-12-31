@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.5 - 2026-12-31
+- Memory: large direct files are streamed. Each parallel range is read in 256 KiB pieces and written at its offset as it arrives (`write_at`), with no whole-chunk buffer. 372 MB file: peak RSS 17.5-17.9 MB (0.0.4: 244 MB before it aborted); 27.9 MB file: 14.6 MB at `-j 8` (0.0.4: 43.4 MB). Output byte-identical to curl.
+- Direct ranged downloads and HLS write to `NAME.part` and rename to `NAME` only on success; a failed run never leaves a half file under the final name.
+- Resume for large direct files: `NAME.part.state` holds `TOTAL DONE`, updated after each batch; running the same command again continues from DONE (`resuming at X MiB`). `--no-resume` starts fresh. HLS does not resume. Tested by killing a 372 MB download at 90 MiB and resuming twice; result byte-identical to curl.
+- Rate limits: on HTTP 429/503 bld-dl waits for the server's `Retry-After` (default 5 s, cap 60 s) and prints `HTTP 429 (rate limited), waiting N s`; the first request is retried too. 0.0.4 aborted in this case.
+- Retries: chunks and HLS segments are tried 3 times, with 1 s then 3 s pauses (`backoff_ms`). A short disk write counts as a failed chunk.
+- On abort, the message says how much is kept in `NAME.part` and that rerunning resumes.
+- Progress lines show average speed: `A / B MiB, S MB/s` and `segment a/b, S MB/s`.
+- Tests: 11 unit tests (new: `parse_state`, `backoff_ms`, `speed_str`, `retry_after_ms`). Smoke test: 17 checks (new: multi-chunk file, resume from state file, no final file on failure).
+
 ## 0.0.4 - 2026-12-31
 - Fix: range chunks are now 10 MiB (was 16 MiB). YouTube's media servers throttle larger range requests; one 24 MB video took 324 s before and 3.3 s after. Also lowers peak memory on large files.
 - Fix: IPv4 addresses are tried first (`Ipv4First` resolver layer). On a network with a broken IPv6 route, `example.com` failed after a 15 s connect timeout; now 0.15 s.

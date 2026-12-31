@@ -1,6 +1,6 @@
 Package {
     name: "blood_dl"
-    version: "0.0.4"
+    version: "0.0.5"
     entry: "blood_dl.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

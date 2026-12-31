@@ -3,3 +3,5 @@ bld-dl
 *.ts
 *.mp4
 AGENTS.md
+.dsh-brief-*.md
+.verify-*.sh

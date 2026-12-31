@@ -2,7 +2,7 @@
 
 A fast, small downloader written in [Blood](https://github.com/anomalyco/blood). It is a **companion to yt-dlp, not a replacement**: it does the cases it supports (direct files, open HLS streams) faster and with less memory, and tells you to use yt-dlp for everything else.
 
-Status: **0.0.4, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
+Status: **0.0.5, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
 
 ## Install
 
@@ -21,7 +21,10 @@ bld-dl https://host/stream.m3u8 -o video.ts     # HLS: best variant, parallel se
 bld-dl https://host/stream.m3u8 -j 4 -o v.ts    # choose parallelism (1-64, default 8)
 bld-dl https://host/page --list                 # print media URLs found in the page source
 bld-dl https://host/x.webm --no-page -o x.webm  # never scan an HTML page; exit 3 instead
+bld-dl https://host/big.mp4 --no-resume -o b.mp4 # ignore any partial download and start over
 ```
+
+Large direct files and HLS streams are written to `FILE.part` and renamed to `FILE` only when complete, so a failed run never leaves a half file under the final name. For large direct files an interrupted run keeps `FILE.part` plus `FILE.part.state` (`TOTAL DONE`); running the same command again resumes from the last completed batch (`--no-resume` starts over). HLS is not resumed. Each chunk or segment is tried up to 3 times (1 s, then 3 s pause). When the server answers 429 or 503, bld-dl waits as long as its `Retry-After` header asks (default 5 s, at most 60 s) and says so. Large direct files are streamed to disk in 256 KiB pieces, so memory stays flat whatever the file size. Progress lines show the average speed, e.g. `bld-dl: 20 / 26 MiB, 8.1 MB/s`.
 
 Exit codes: `0` ok, `1` network/HTTP/write error, `2` bad usage (https only), `3` no media found, `4` encrypted HLS, `5` size cap hit.
 
@@ -36,7 +39,8 @@ HLS output is MPEG-TS written in playlist order. Remux if you want MP4: `ffmpeg 
 | Merging separate video and audio | Not in bld-dl; the `dl` wrapper does it with ffmpeg |
 | Cookies, logins, private links | Deliberately excluded because of unaudited TLS |
 | `http://` | Refused on purpose |
-| Resume, rate limit, subtitles, metadata | Not implemented |
+| Resume of HLS streams and of small single-response files | Only large direct files (ranged) resume |
+| Bandwidth cap, subtitles, metadata | Not implemented |
 
 Caps: 1 GiB per file, 8 GiB per HLS stream.
 
@@ -50,7 +54,8 @@ Machine: HP Pavilion 14, i5-1155G7 (8 threads), Linux 7.0, home broadband. Media
 | Direct MP4: peak RSS | 8 MB | 78 MB | |
 | HLS, 181 segments, 52 MB: time | 7-13 s (8 jobs), noisy | 16.1 s default, 10.8-12.6 s with `-N 8` | bld-dl serial (`-j 1`): 126 s |
 | HLS: peak RSS | 25-35 MB | 96-107 MB | |
-| Direct 275 MB file: time / peak RSS | 36.8-41.2 s / 332-356 MB | not measured | curl 43.3 s / 14 MB (one run); gain is within noise |
+| Direct 275 MB file (0.0.4): time / peak RSS | 36.8-41.2 s / 332-356 MB | not measured | curl 43.3 s / 14 MB (one run); gain is within noise |
+| Direct 372 MB file (0.0.5): peak RSS | 17.5-17.9 MB | not measured | 0.0.4 used 244 MB and then aborted on HTTP 429; curl 13.7 MB. Time not compared: the host rate-limited this IP (one 60 s wait) |
 
 Claims are limited to what [docs/FINDINGS.md](docs/FINDINGS.md) supports. Output was byte-identical to curl on both direct and HLS (ordered concat) tests.
 
@@ -83,8 +88,8 @@ Real-world test, top 10 AI videos on YouTube this week (yt-dlp extracts, bld-dl 
 ## Develop
 
 ```sh
-blood check && blood lint && blood test      # 5 unit tests, lint clean
-./smoke.sh ./bld-dl                             # 13 network checks (needs curl, ffprobe)
+blood check && blood lint && blood test      # 11 unit tests, lint clean
+./smoke.sh ./bld-dl                             # 17 network checks (needs curl, ffprobe)
 ./bench.sh 3                                 # benchmark vs yt-dlp
 ```
 
