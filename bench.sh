@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# bdl vs yt-dlp benchmark. Usage: ./bench.sh [runs]   Prints markdown rows: tool, median seconds, peak RSS MB.
-RUNS=${1:-3}; BDL=${BDL:-./bdl}; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+# bld-dl vs yt-dlp benchmark. Usage: ./bench.sh [runs]   Prints markdown rows: tool, median seconds, peak RSS MB.
+RUNS=${1:-3}; BDL=${BDL:-./bld-dl}; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 HLS=https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_4x3/gear1/prog_index.m3u8
 MP4=https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4
 row(){ # label, cmd...
@@ -14,11 +14,11 @@ row(){ # label, cmd...
 }
 echo "### direct MP4 (4.4 MB)"; echo "| tool | median s | peak MB |"; echo "|---|---|---|"
 row "curl" curl -sL -o "$T/out.mp4" $MP4
-row "bdl" $BDL $MP4 -o "$T/out.mp4"
+row "bld-dl" $BDL $MP4 -o "$T/out.mp4"
 row "yt-dlp" yt-dlp -q --no-warnings -o "$T/out.mp4" $MP4
 echo; echo "### HLS, 181 segments, 52 MB"; echo "| tool | median s | peak MB |"; echo "|---|---|---|"
 echo "(skipping -j 1: 126 s per run)"
 
-row "bdl -j 8 (default)" $BDL $HLS -o "$T/out.ts"
+row "bld-dl -j 8 (default)" $BDL $HLS -o "$T/out.ts"
 row "yt-dlp" yt-dlp -q --no-warnings -o "$T/out.mp4" $HLS
 row "yt-dlp -N 16" yt-dlp -q --no-warnings -N 16 -o "$T/out.mp4" $HLS

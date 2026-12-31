@@ -6,13 +6,13 @@ All numbers: HP Pavilion 14 (i5-1155G7, 8 threads, 7.5 GB RAM), Linux Mint 22.3,
 
 | # | Claim | Evidence | Strength |
 |---|---|---|---|
-| C1 | bdl matches curl on a direct file (same bytes, same time) | `smoke.sh` byte compare; 0.97 s vs 0.96 s | Strong (one 4.4 MB file) |
-| C2 | bdl is faster than yt-dlp on direct files | 0.97 s vs 4.44 s | Mostly yt-dlp start-up cost (Python import, extractor probing); gap shrinks for large files |
-| C3 | bdl uses far less memory | 8 MB vs 78 MB direct; 25-35 MB vs 96-107 MB HLS | Strong |
-| C4 | Parallel segments make HLS about 12-18x faster than serial bdl | 126 s (`-j 1`) vs 7-10 s | Strong |
-| C5 | bdl HLS is faster than yt-dlp | 7-10 s vs 16.1 s default; vs 10.8-12.3 s with `-N 8/16` | Moderate: network noise (observed 7-17 s run to run); advantage over `-N` is about 1.2-1.6x |
+| C1 | bld-dl matches curl on a direct file (same bytes, same time) | `smoke.sh` byte compare; 0.97 s vs 0.96 s | Strong (one 4.4 MB file) |
+| C2 | bld-dl is faster than yt-dlp on direct files | 0.97 s vs 4.44 s | Mostly yt-dlp start-up cost (Python import, extractor probing); gap shrinks for large files |
+| C3 | bld-dl uses far less memory | 8 MB vs 78 MB direct; 25-35 MB vs 96-107 MB HLS | Strong |
+| C4 | Parallel segments make HLS about 12-18x faster than serial bld-dl | 126 s (`-j 1`) vs 7-10 s | Strong |
+| C5 | bld-dl HLS is faster than yt-dlp | 7-10 s vs 16.1 s default; vs 10.8-12.3 s with `-N 8/16` | Moderate: network noise (observed 7-17 s run to run); advantage over `-N` is about 1.2-1.6x |
 | C6 | HLS output is correct | Byte-identical to ordered curl concat; ffprobe duration 1800.1 s, same as yt-dlp's; remuxes with ffmpeg | Strong (one stream) |
-| C7 | bdl is not a yt-dlp replacement | No extractors, DASH, encryption, merge, cookies | Fact |
+| C7 | bld-dl is not a yt-dlp replacement | No extractors, DASH, encryption, merge, cookies | Fact |
 
 ## Not claimed / not tested
 
@@ -33,7 +33,7 @@ All numbers: HP Pavilion 14 (i5-1155G7, 8 threads, 7.5 GB RAM), Linux Mint 22.3,
 6. `http.request_text_tls` in the Blood `http` package only formats request bytes. The sending path is `http.Client` with `http.Client.Live`, `tls.Unaudited`, `http.DnsLookup`.
 7. `blood pkg add http.tls --caps ...` did not write the grants for transitive caps in this setup; `package.blood` was written by hand.
 
-## Why bdl can be faster (hypotheses, not all verified)
+## Why bld-dl can be faster (hypotheses, not all verified)
 
 - Native binary, no interpreter start-up (explains C2; start-up not profiled separately).
 - No extractor dispatch, no format selection.
@@ -42,21 +42,21 @@ All numbers: HP Pavilion 14 (i5-1155G7, 8 threads, 7.5 GB RAM), Linux Mint 22.3,
 
 ## Reproduce
 
-`./smoke.sh ./bdl` (13 checks), `./bench.sh 3`. Hosts used: download.blender.org, devstreaming-cdn.apple.com, developer.mozilla.org. They may change or disappear.
+`./smoke.sh ./bld-dl` (13 checks), `./bench.sh 3`. Hosts used: download.blender.org, devstreaming-cdn.apple.com, developer.mozilla.org. They may change or disappear.
 
 ## Update 2026-12-31: `dl` wrapper and the network floor
 
-- `dl URL [-o FILE]` (in repo as `dl`): plain media or open `.m3u8` goes to bdl (HLS remuxed to MP4 with `ffmpeg -c copy`, about 1 s), everything else or any bdl failure goes to yt-dlp.
+- `dl URL [-o FILE]` (in repo as `dl`): plain media or open `.m3u8` goes to bld-dl (HLS remuxed to MP4 with `ffmpeg -c copy`, about 1 s), everything else or any bld-dl failure goes to yt-dlp.
 - Direct MP4 through `dl`: 0.85-0.92 s vs yt-dlp 4.2-4.3 s (3 runs each). `yt-dlp --version` alone takes 1.9 s, so about half of yt-dlp's time here is start-up.
-- HLS to MP4 through `dl`, 3 runs: 21.6, 14.3, 24.6 s vs yt-dlp -N 8: 12.6, 12.6, 12.0 s. bdl alone ranged 8.1-13.1 s in that window plus 1 s remux. **Not a reliable win**: on this link bdl at best matches yt-dlp -N 8, and its best runs (7.0-7.4 s) equal `curl --parallel` (7.04 s), the network floor.
+- HLS to MP4 through `dl`, 3 runs: 21.6, 14.3, 24.6 s vs yt-dlp -N 8: 12.6, 12.6, 12.0 s. bld-dl alone ranged 8.1-13.1 s in that window plus 1 s remux. **Not a reliable win**: on this link bld-dl at best matches yt-dlp -N 8, and its best runs (7.0-7.4 s) equal `curl --parallel` (7.04 s), the network floor.
 - Tried batching 16x more segments per round to remove batch barriers: 8.5-9.0 s and 49 MB vs 7-9 s and 25-35 MB. Reverted.
-- Corrected claim C5: bdl HLS is "about equal to yt-dlp -N 8, sometimes faster, sometimes slower"; bdl's wins are start-up time and memory, not raw HLS throughput.
+- Corrected claim C5: bld-dl HLS is "about equal to yt-dlp -N 8, sometimes faster, sometimes slower"; bld-dl's wins are start-up time and memory, not raw HLS throughput.
 
 ## Update 2026-12-31 (0.0.2): ranged parallel download
 
-- Test: 275,524,128 B file on download.blender.org, single run each. curl 43.3 s / 14 MB RSS; bdl `-j 8` 36.8 s / 332 MB RSS. Output byte-identical (`cmp`).
+- Test: 275,524,128 B file on download.blender.org, single run each. curl 43.3 s / 14 MB RSS; bld-dl `-j 8` 36.8 s / 332 MB RSS. Output byte-identical (`cmp`).
 - A second run of the same test took 41.2 s / 356 MB, so two runs give 36.8 and 41.2 s against one curl run of 43.3 s: a gain of 5-15%, within network noise. Not a proven speed-up.
-- Gain is about 15% at best on this link; it is a single run on a link where one stream already gets ~8 MB/s, so treat it as indicative only. Memory is about 23x curl's, so for big files bdl trades RAM for speed. Reducing chunk size or writing chunks as they arrive is future work.
+- Gain is about 15% at best on this link; it is a single run on a link where one stream already gets ~8 MB/s, so treat it as indicative only. Memory is about 23x curl's, so for big files bld-dl trades RAM for speed. Reducing chunk size or writing chunks as they arrive is future work.
 - A first attempt with 4 MiB chunks got HTTP 429 (rate limit) from the host after many earlier test runs from the same IP; 16 MiB chunks complete. Parallel ranges can trigger limits on some hosts; use `-j 1` or yt-dlp then.
 - Extra requests per file: 1 + ceil(size/16 MiB).
 - Claim C3 (low memory) now applies to small files and HLS only, not to large ranged downloads.

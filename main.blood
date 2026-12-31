@@ -1,6 +1,6 @@
-/// bdl: small video downloader in Blood. Direct media files, HLS (m3u8) playlists, and pages that embed a media URL.
+/// bld-dl: small video downloader in Blood. Direct media files, HLS (m3u8) playlists, and pages that embed a media URL.
 /// Not a yt-dlp replacement: no site extractors, no DRM, no encrypted HLS, no signature solving. `dl` falls back to yt-dlp.
-/// usage: bdl https://URL [-o FILE] [-j N] [--list]
+/// usage: bld-dl https://URL [-o FILE] [-j N] [--list]
 namespace blood_dl
 
 const MAX_BYTES: u64 = 1_073_741_824
@@ -194,14 +194,14 @@ fn first_fetch(url: str) -> http.ClientResponse needs { http.Client } fails { ht
 fn download(url: str, out: str, depth: u64, workers: u64) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
     let r = first_fetch(url)?
     if r.status < 200 || r.status >= 300 {
-        std.sys.Stdio.eprintln("bdl: HTTP ${r.status}")
+        std.sys.Stdio.eprintln("bld-dl: HTTP ${r.status}")
         return 1
     }
     let ctype = r.header("content-type") ?? ""
     if is_hls(url, ctype) {
         let text = r.text()?
         if text.contains("#EXT-X-KEY") && !text.contains("METHOD=NONE") {
-            std.sys.Stdio.eprintln("bdl: encrypted HLS, not supported (use yt-dlp)")
+            std.sys.Stdio.eprintln("bld-dl: encrypted HLS, not supported (use yt-dlp)")
             return 4
         }
         let variant = best_variant(text, url)
@@ -210,7 +210,7 @@ fn download(url: str, out: str, depth: u64, workers: u64) -> u8 needs { http.Cli
         }
         let segs = segments(text, url)
         if segs.is_empty() {
-            std.sys.Stdio.eprintln("bdl: playlist has no segments")
+            std.sys.Stdio.eprintln("bld-dl: playlist has no segments")
             return 3
         }
         let name = if out.is_empty() { default_name(url, true) } else { out.clone() }
@@ -225,7 +225,7 @@ fn download(url: str, out: str, depth: u64, workers: u64) -> u8 needs { http.Cli
             let got = std.tasks.all_n(n, n, |k| { try fetch_seg(segs[base + k].clone()) })?
             for g in got {
                 if g.is_empty() {
-                    std.sys.Stdio.eprintln("bdl: segment failed (HTTP error or empty), aborting")
+                    std.sys.Stdio.eprintln("bld-dl: segment failed (HTTP error or empty), aborting")
                     return 1
                 }
                 std.sys.Fs.write_all(fd, g)?
@@ -233,12 +233,12 @@ fn download(url: str, out: str, depth: u64, workers: u64) -> u8 needs { http.Cli
             }
             at += n
             if total > MAX_TOTAL {
-                std.sys.Stdio.eprintln("bdl: over 8 GiB, stopping (use yt-dlp)")
+                std.sys.Stdio.eprintln("bld-dl: over 8 GiB, stopping (use yt-dlp)")
                 return 5
             }
-            std.sys.Stdio.eprintln("bdl: segment ${at}/${segs.len()}")
+            std.sys.Stdio.eprintln("bld-dl: segment ${at}/${segs.len()}")
         }
-        std.sys.Stdio.eprintln("bdl: wrote ${name} (${total} bytes)")
+        std.sys.Stdio.eprintln("bld-dl: wrote ${name} (${total} bytes)")
         return 0
     }
     if is_media_type(url, ctype) {
@@ -246,11 +246,11 @@ fn download(url: str, out: str, depth: u64, workers: u64) -> u8 needs { http.Cli
         let total = range_total(r.header("content-range") ?? "")
         if r.status != 206 || total <= CHUNK {
             std.sys.Fs.write_atomic(name, r.bytes())?
-            std.sys.Stdio.eprintln("bdl: wrote ${name} (${r.bytes().len()} bytes)")
+            std.sys.Stdio.eprintln("bld-dl: wrote ${name} (${r.bytes().len()} bytes)")
             return 0
         }
         if total > MAX_TOTAL {
-            std.sys.Stdio.eprintln("bdl: file over 8 GiB (use yt-dlp)")
+            std.sys.Stdio.eprintln("bld-dl: file over 8 GiB (use yt-dlp)")
             return 5
         }
         std.sys.Fs.write(name, [])?
@@ -265,27 +265,27 @@ fn download(url: str, out: str, depth: u64, workers: u64) -> u8 needs { http.Cli
             let got = std.tasks.all_n(n, workers, |k| { try chunk(url, base + k * CHUNK, std.num.min(total - 1, base + (k + 1) * CHUNK - 1)) })?
             for g in got {
                 if g.is_empty() {
-                    std.sys.Stdio.eprintln("bdl: chunk failed or short, aborting")
+                    std.sys.Stdio.eprintln("bld-dl: chunk failed or short, aborting")
                     return 1
                 }
                 std.sys.Fs.write_all(fd, g)?
             }
             off += n * CHUNK
-            std.sys.Stdio.eprintln("bdl: ${std.num.min(off, total) / 1048576} / ${total / 1048576} MiB")
+            std.sys.Stdio.eprintln("bld-dl: ${std.num.min(off, total) / 1048576} / ${total / 1048576} MiB")
         }
-        std.sys.Stdio.eprintln("bdl: wrote ${name} (${total} bytes)")
+        std.sys.Stdio.eprintln("bld-dl: wrote ${name} (${total} bytes)")
         return 0
     }
     if depth >= 1 {
-        std.sys.Stdio.eprintln("bdl: no media at ${url}")
+        std.sys.Stdio.eprintln("bld-dl: no media at ${url}")
         return 3
     }
     let found = find_media(r.text()?)
     if found.is_empty() {
-        std.sys.Stdio.eprintln("bdl: no media URL found in page (try yt-dlp)")
+        std.sys.Stdio.eprintln("bld-dl: no media URL found in page (try yt-dlp)")
         return 3
     }
-    std.sys.Stdio.eprintln("bdl: found ${found.len()} media URL(s); using ${found[0]}")
+    std.sys.Stdio.eprintln("bld-dl: found ${found.len()} media URL(s); using ${found[0]}")
     download(found[0].clone(), out, depth + 1, workers)?
 }
 
@@ -312,11 +312,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
         i += 1
     }
     if !url.starts_with("https://") {
-        std.sys.Stdio.eprintln("usage: bdl https://URL [-o FILE] [-j N] [--list]   (https only)")
+        std.sys.Stdio.eprintln("usage: bld-dl https://URL [-o FILE] [-j N] [--list]   (https only)")
         return 2
     }
     try {
-        provide { std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live, http.Client.Redirects(http.RedirectConfig {}), http.Client.DefaultHeader("user-agent", "Mozilla/5.0 (X11; Linux x86_64) bdl/0.0.2") } {
+        provide { std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live, http.Client.Redirects(http.RedirectConfig {}), http.Client.DefaultHeader("user-agent", "Mozilla/5.0 (X11; Linux x86_64) bld-dl/0.0.2") } {
             if list {
                 let found = find_media(fetch(url)?.text()?)
                 for u in found {
@@ -328,16 +328,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
         }
     } catch {
         http.ClientError.Request { kind, .. } => {
-            std.sys.Stdio.eprintln("bdl: request failed: ${std.text.show(kind)}")
+            std.sys.Stdio.eprintln("bld-dl: request failed: ${std.text.show(kind)}")
             1
         },
         http.ClientError.Response { status, .. } => {
-            std.sys.Stdio.eprintln("bdl: HTTP ${status}")
+            std.sys.Stdio.eprintln("bld-dl: HTTP ${status}")
             1
         },
         http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => 2,
         std.sys.IoError { path: p, .. } => {
-            std.sys.Stdio.eprintln("bdl: cannot write ${p}")
+            std.sys.Stdio.eprintln("bld-dl: cannot write ${p}")
             1
         },
     }

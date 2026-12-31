@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# bdl smoke test: needs network, curl, ffprobe. Usage: ./smoke.sh [path-to-bdl]
-BDL=${1:-./bdl}; FFPROBE=${FFPROBE:-ffprobe}; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+# bld-dl smoke test: needs network, curl, ffprobe. Usage: ./smoke.sh [path-to-bld-dl]
+BDL=${1:-./bld-dl}; FFPROBE=${FFPROBE:-ffprobe}; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 pass=0; fail=0
 ok(){ if [ "$2" = 0 ]; then echo "PASS $1"; pass=$((pass+1)); else echo "FAIL $1"; fail=$((fail+1)); fi; }
 MP4=https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4
