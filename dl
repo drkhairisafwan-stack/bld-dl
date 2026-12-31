@@ -1,17 +1,38 @@
 #!/usr/bin/env bash
 # dl URL [-o FILE]: bld-dl for plain files / open m3u8 (fast), yt-dlp for everything else or when bld-dl can't.
+# bld-dl is stopped if its output stops growing for DL_STALL seconds (default 45), then yt-dlp takes over.
 FF=$HOME/.hermes/tools/ffmpeg-9.0.1-linux-x64/bin/ffmpeg; [ -x "$FF" ] || FF=ffmpeg
+STALL=${DL_STALL:-45}
 url=$1; [ -n "$url" ] || { echo "usage: dl URL [-o FILE]"; exit 2; }; shift
 out=; [ "$1" = -o ] && out=$2
 ytdlp(){ if [ -n "$out" ]; then yt-dlp -o "$out" "$url"; else yt-dlp "$url"; fi; }
+
+# run_bdl FILE: run bld-dl into FILE, watching FILE and its atomic temp file for growth.
+run_bdl(){
+  local f=$1 d b last=-1 idle=0 now
+  d=$(dirname -- "$f"); b=$(basename -- "$f")
+  bld-dl "$url" -o "$f" >/dev/null 2>&1 & local pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 1
+    now=$(cat "$f" "$d"/."$b".blood-tmp-* 2>/dev/null | wc -c)
+    if [ "$now" -gt "$last" ]; then last=$now; idle=0; else idle=$((idle + 1)); fi
+    if [ "$idle" -ge "$STALL" ]; then
+      kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+      rm -f "$d"/."$b".blood-tmp-* 2>/dev/null
+      echo "dl: bld-dl stalled for ${STALL}s" >&2; return 124
+    fi
+  done
+  wait "$pid"
+}
+
 case "${url%%\?*}" in
   https://*.m3u8)
     ts=$(mktemp --suffix=.ts); name=${out:-$(basename "${url%%\?*}" .m3u8).mp4}
-    if bld-dl "$url" -o "$ts" 2>/dev/null && "$FF" -v error -y -i "$ts" -c copy "$name"; then rm -f "$ts"; echo "dl: $name (bld-dl)"; exit 0; fi
+    if run_bdl "$ts" && "$FF" -v error -y -i "$ts" -c copy "$name"; then rm -f "$ts"; echo "dl: $name (bld-dl)"; exit 0; fi
     rm -f "$ts"; echo "dl: bld-dl could not do it, using yt-dlp" >&2; ytdlp ;;
   https://*.mp4|https://*.webm|https://*.m4a|https://*.mp3|https://*.mkv)
     name=${out:-$(basename "${url%%\?*}")}
-    if bld-dl "$url" -o "$name" 2>/dev/null; then echo "dl: $name (bld-dl)"; exit 0; fi
-    echo "dl: bld-dl could not do it, using yt-dlp" >&2; ytdlp ;;
+    if run_bdl "$name"; then echo "dl: $name (bld-dl)"; exit 0; fi
+    rm -f "$name"; echo "dl: bld-dl could not do it, using yt-dlp" >&2; ytdlp ;;
   *) ytdlp ;;
 esac

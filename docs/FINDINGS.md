@@ -60,3 +60,10 @@ All numbers: HP Pavilion 14 (i5-1155G7, 8 threads, 7.5 GB RAM), Linux Mint 22.3,
 - A first attempt with 4 MiB chunks got HTTP 429 (rate limit) from the host after many earlier test runs from the same IP; 16 MiB chunks complete. Parallel ranges can trigger limits on some hosts; use `-j 1` or yt-dlp then.
 - Extra requests per file: 1 + ceil(size/16 MiB).
 - Claim C3 (low memory) now applies to small files and HLS only, not to large ranged downloads.
+
+## Update 2026-12-31 (0.0.3): DNS stall found while comparing
+
+- `test-streams.mux.dev` HLS streams hung in bld-dl (0 bytes in 40 s, even with `-j 1`) while curl took about 1 s per segment. On this network the AAAA (IPv6) DNS query for that host times out after 10 s (`dig AAAA` 10.07 s, `dig A` 0.06 s). bld-dl's resolver (Blood `http.DnsLookup`) appears to wait for it on every new connection; curl uses the A answer. Strace shows the stall begins at a DNS socket to 127.0.0.53.
+- Not fixed in 0.0.3: it needs a resolver option in Blood's `http` package (A-first, or a per-record timeout). Workaround: use yt-dlp for such hosts (the `dl` wrapper now gives bld-dl a time limit and then falls back).
+- The mux link is left out of `urls.txt` because the comparison would measure the DNS fault, not the downloaders.
+- A chunk-size experiment (8 and 4 MiB) was discarded: three of four runs failed at once from a test-setup fault, and the one finished run wrote only 209,715,200 of 275,524,128 bytes. 16 MiB stays.

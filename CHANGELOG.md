@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.3 - 2026-12-31
+- Renamed from `bdl` to `bld-dl` (binary, repo, docs).
+- `compare.py` + `urls.txt`: runs every link through bld-dl and yt-dlp and writes `docs/COMPARISON.md` (time, peak RSS, bytes, ffprobe duration, speedup).
+- `dl` wrapper: stops bld-dl when its output stops growing for 45 s (`DL_STALL`) and falls back to yt-dlp. Checks every second, so small files stay about 1 s.
+- Found: some hosts stall bld-dl because Blood's resolver waits on a slow IPv6 (AAAA) DNS answer. Documented in `docs/FINDINGS.md`; not fixed in bld-dl itself.
+
 ## 0.0.2 - 2026-12-31
 - Large direct files are fetched as parallel 16 MiB HTTP range requests, written in order. Falls back to a single request when the server has no range support.
 - 275 MB test file: 36.8 and 41.2 s (two runs) vs curl 43.3 s (one run), byte-identical. Peak memory 332 MB (8 jobs x 16 MiB chunks, plus copies); small files stay under 10 MB.

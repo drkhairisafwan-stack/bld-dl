@@ -1,0 +1,8 @@
+# direct file
+https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4
+# direct file, larger
+https://download.blender.org/durian/trailer/sintel_trailer-720p.mp4
+# open HLS (single variant, 30 min)
+https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_4x3/gear1/prog_index.m3u8
+# site-only (needs an extractor): expect bld-dl to fail, yt-dlp to work
+https://www.youtube.com/watch?v=jNQXAC9IVRw

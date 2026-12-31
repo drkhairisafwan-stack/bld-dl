@@ -316,7 +316,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
         return 2
     }
     try {
-        provide { std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live, http.Client.Redirects(http.RedirectConfig {}), http.Client.DefaultHeader("user-agent", "Mozilla/5.0 (X11; Linux x86_64) bld-dl/0.0.2") } {
+        provide { std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live, http.Client.Redirects(http.RedirectConfig {}), http.Client.DefaultHeader("user-agent", "Mozilla/5.0 (X11; Linux x86_64) bld-dl/0.0.3") } {
             if list {
                 let found = find_media(fetch(url)?.text()?)
                 for u in found {

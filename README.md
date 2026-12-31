@@ -2,7 +2,7 @@
 
 A fast, small downloader written in [Blood](https://github.com/anomalyco/blood). It is a **companion to yt-dlp, not a replacement**: it does the cases it supports (direct files, open HLS streams) faster and with less memory, and tells you to use yt-dlp for everything else.
 
-Status: **0.0.2, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
+Status: **0.0.3, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
 
 ## Install
 
@@ -52,6 +52,14 @@ Machine: HP Pavilion 14, i5-1155G7 (8 threads), Linux 7.0, home broadband. Media
 | Direct 275 MB file: time / peak RSS | 36.8-41.2 s / 332-356 MB | not measured | curl 43.3 s / 14 MB (one run); gain is within noise |
 
 Claims are limited to what [docs/FINDINGS.md](docs/FINDINGS.md) supports. Output was byte-identical to curl on both direct and HLS (ordered concat) tests.
+
+## Compare with yt-dlp on your own links
+
+```sh
+./compare.py urls.txt --runs 3        # one URL per line; writes docs/COMPARISON.md
+```
+
+Latest results: [docs/COMPARISON.md](docs/COMPARISON.md).
 
 ## Develop
 

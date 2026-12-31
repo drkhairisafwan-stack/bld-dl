@@ -1,7 +1,7 @@
 # Announcement drafts (post when ready)
 
 **Short (X / Mastodon / Bluesky):**
-bld-dl 0.0.2: a small downloader written in Blood. Plain files and open HLS streams, parallel pieces, 8 MB RAM on small files. A companion to yt-dlp, not a replacement. Findings, limits and benchmark script are in the repo. https://github.com/drkhairisafwan-stack/bld-dl
+bld-dl 0.0.3: a small downloader written in Blood. Plain files and open HLS streams, parallel pieces, 8 MB RAM on small files. A companion to yt-dlp, not a replacement. Findings, limits and benchmark script are in the repo. https://github.com/drkhairisafwan-stack/bld-dl
 
 **Show HN / Reddit r/bloodlang style:**
 Title: Show HN: bld-dl, a yt-dlp companion in Blood (direct files and HLS)
