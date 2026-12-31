@@ -4,6 +4,7 @@
 namespace blood_dl
 
 const MAX_BYTES: u64 = 1_073_741_824
+const CHUNK: u64 = 16_777_216
 const MAX_TOTAL: u64 = 8_589_934_592
 
 fn origin(base: str) -> str {
@@ -153,14 +154,45 @@ fn fetch_seg(url: str) -> Vec<u8> needs { http.Client } fails { http.ClientError
     if !first.is_empty() { first } else { ok_bytes(url)? }
 }
 
+/// Total size from a `Content-Range: bytes a-b/total` header, 0 when absent.
+pub fn range_total(h: str) -> u64 {
+    digits_after(h, "/")
+}
+
+fn fetch_range(url: str, a: u64, b: u64) -> http.ClientResponse needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    http.Client.execute(http.ClientRequest.get(url).with_max_response_bytes(CHUNK + 1024).with_timeout(http.ClientTimeout { total_ms: 600_000, idle_ms: 60_000 }).with_header("range", "bytes=${a}-${b}")?)?
+}
+
+/// Bytes a..=b of `url`, or empty unless the server answered 206 with exactly b-a+1 bytes (one retry).
+fn chunk(url: str, a: u64, b: u64) -> Vec<u8> needs { http.Client } fails { http.ClientError } {
+    let first: Vec<u8> = try { exact(url, a, b)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => [] }
+    if !first.is_empty() { first } else { exact(url, a, b)? }
+}
+
+fn exact(url: str, a: u64, b: u64) -> Vec<u8> needs { http.Client } fails { http.ClientError } {
+    let r = try { fetch_range(url, a, b)? } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return [],
+        _ => ?,
+    }
+    if r.status == 206 && r.bytes().len() == b - a + 1 { r.bytes().to_vec() } else { [] }
+}
+
 /// Body of a 2xx response; an error status yields an empty body so the caller retries then fails.
 fn ok_bytes(url: str) -> Vec<u8> needs { http.Client } fails { http.ClientError } {
     let r = fetch(url)?
     if r.status >= 200 && r.status < 300 { r.bytes().to_vec() } else { [] }
 }
 
-fn download(url: str, out: str, depth: u64, workers: u64) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { http.ClientError, std.sys.IoError } {
-    let r = fetch(url)?
+/// First request asks for the first chunk only, so a big media file is never held whole in memory.
+/// A 206 for something that is not media (playlist, page) is re-fetched in full.
+fn first_fetch(url: str) -> http.ClientResponse needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let r = fetch_range(url, 0, CHUNK - 1)?
+    let ctype = r.header("content-type") ?? ""
+    if r.status == 206 && !(is_media_type(url, ctype) && !is_hls(url, ctype)) { fetch(url)? } else { r }
+}
+
+fn download(url: str, out: str, depth: u64, workers: u64) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
+    let r = first_fetch(url)?
     if r.status < 200 || r.status >= 300 {
         std.sys.Stdio.eprintln("bdl: HTTP ${r.status}")
         return 1
@@ -211,8 +243,37 @@ fn download(url: str, out: str, depth: u64, workers: u64) -> u8 needs { http.Cli
     }
     if is_media_type(url, ctype) {
         let name = if out.is_empty() { default_name(url, false) } else { out.clone() }
-        std.sys.Fs.write_atomic(name, r.bytes())?
-        std.sys.Stdio.eprintln("bdl: wrote ${name} (${r.bytes().len()} bytes)")
+        let total = range_total(r.header("content-range") ?? "")
+        if r.status != 206 || total <= CHUNK {
+            std.sys.Fs.write_atomic(name, r.bytes())?
+            std.sys.Stdio.eprintln("bdl: wrote ${name} (${r.bytes().len()} bytes)")
+            return 0
+        }
+        if total > MAX_TOTAL {
+            std.sys.Stdio.eprintln("bdl: file over 8 GiB (use yt-dlp)")
+            return 5
+        }
+        std.sys.Fs.write(name, [])?
+        let fd = std.sys.Fs.open(name, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, r.bytes())?
+        let off: u64 = CHUNK
+        while off < total {
+            let left = (total - off + CHUNK - 1) / CHUNK
+            let n = std.num.min(workers, left)
+            let base = off
+            let got = std.tasks.all_n(n, workers, |k| { try chunk(url, base + k * CHUNK, std.num.min(total - 1, base + (k + 1) * CHUNK - 1)) })?
+            for g in got {
+                if g.is_empty() {
+                    std.sys.Stdio.eprintln("bdl: chunk failed or short, aborting")
+                    return 1
+                }
+                std.sys.Fs.write_all(fd, g)?
+            }
+            off += n * CHUNK
+            std.sys.Stdio.eprintln("bdl: ${std.num.min(off, total) / 1048576} / ${total / 1048576} MiB")
+        }
+        std.sys.Stdio.eprintln("bdl: wrote ${name} (${total} bytes)")
         return 0
     }
     if depth >= 1 {
@@ -255,7 +316,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
         return 2
     }
     try {
-        provide { std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live, http.Client.Redirects(http.RedirectConfig {}), http.Client.DefaultHeader("user-agent", "Mozilla/5.0 (X11; Linux x86_64) bdl/0.0.1") } {
+        provide { std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live, http.Client.Redirects(http.RedirectConfig {}), http.Client.DefaultHeader("user-agent", "Mozilla/5.0 (X11; Linux x86_64) bdl/0.0.2") } {
             if list {
                 let found = find_media(fetch(url)?.text()?)
                 for u in found {
@@ -274,6 +335,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
             std.sys.Stdio.eprintln("bdl: HTTP ${status}")
             1
         },
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => 2,
         std.sys.IoError { path: p, .. } => {
             std.sys.Stdio.eprintln("bdl: cannot write ${p}")
             1
@@ -314,4 +376,9 @@ test "default names" {
     assert default_name("https://a.com/v/clip.mp4?x=1", false) == "clip.mp4"
     assert default_name("https://a.com/v/watch", false) == "video.mp4"
     assert default_name("https://a.com/v/i.m3u8", true) == "video.ts"
+}
+
+test "range_total parses content-range" {
+    assert range_total("bytes 0-4194303/275524128") == 275524128
+    assert range_total("") == 0
 }

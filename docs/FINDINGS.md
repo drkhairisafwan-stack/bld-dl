@@ -51,3 +51,11 @@ All numbers: HP Pavilion 14 (i5-1155G7, 8 threads, 7.5 GB RAM), Linux Mint 22.3,
 - HLS to MP4 through `dl`, 3 runs: 21.6, 14.3, 24.6 s vs yt-dlp -N 8: 12.6, 12.6, 12.0 s. bdl alone ranged 8.1-13.1 s in that window plus 1 s remux. **Not a reliable win**: on this link bdl at best matches yt-dlp -N 8, and its best runs (7.0-7.4 s) equal `curl --parallel` (7.04 s), the network floor.
 - Tried batching 16x more segments per round to remove batch barriers: 8.5-9.0 s and 49 MB vs 7-9 s and 25-35 MB. Reverted.
 - Corrected claim C5: bdl HLS is "about equal to yt-dlp -N 8, sometimes faster, sometimes slower"; bdl's wins are start-up time and memory, not raw HLS throughput.
+
+## Update 2026-12-31 (0.0.2): ranged parallel download
+
+- Test: 275,524,128 B file on download.blender.org, single run each. curl 43.3 s / 14 MB RSS; bdl `-j 8` 36.8 s / 332 MB RSS. Output byte-identical (`cmp`).
+- Gain is about 15% on this link; it is a single run on a link where one stream already gets ~8 MB/s, so treat it as indicative only. Memory is about 23x curl's, so for big files bdl trades RAM for speed. Reducing chunk size or writing chunks as they arrive is future work.
+- A first attempt with 4 MiB chunks got HTTP 429 (rate limit) from the host after many earlier test runs from the same IP; 16 MiB chunks complete. Parallel ranges can trigger limits on some hosts; use `-j 1` or yt-dlp then.
+- Extra requests per file: 1 + ceil(size/16 MiB).
+- Claim C3 (low memory) now applies to small files and HLS only, not to large ranged downloads.
