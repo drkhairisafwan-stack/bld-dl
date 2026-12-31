@@ -2,7 +2,7 @@
 
 A fast, small downloader written in [Blood](https://github.com/anomalyco/blood). It is a **companion to yt-dlp, not a replacement**: it does the cases it supports (direct files, open HLS streams) faster and with less memory, and tells you to use yt-dlp for everything else.
 
-Status: **0.0.7, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
+Status: **0.0.8, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
 
 ## Install
 
@@ -32,7 +32,7 @@ dl -f links.txt              # one link per line, # comments allowed; exit 1 if 
 dl search:"AI Microdrama" -n 5   # first 5 YouTube results (default 5)
 ```
 
-Large direct files and HLS streams are written to `FILE.part` and renamed to `FILE` only when complete, so a failed run never leaves a half file under the final name. For large direct files an interrupted run keeps `FILE.part` plus `FILE.part.state` (`TOTAL DONE`); running the same command again resumes from the last completed batch (`--no-resume` starts over). HLS is not resumed. Each chunk or segment is tried up to 3 times (1 s, then 3 s pause). When the server answers 429 or 503, bld-dl waits as long as its `Retry-After` header asks (default 5 s, at most 60 s) and says so. Large direct files are streamed to disk in 256 KiB pieces, so memory stays flat whatever the file size. Progress lines show the average speed, e.g. `bld-dl: 20 / 26 MiB, 8.1 MB/s`.
+Large direct files and HLS streams are written to `FILE.part` and renamed to `FILE` only when complete, so a failed run never leaves a half file under the final name. For large direct files an interrupted run keeps `FILE.part` plus `FILE.part.state` (`TOTAL DONE`); running the same command again resumes from the last completed batch (`--no-resume` starts over). An interrupted HLS run likewise keeps `FILE.part` and `FILE.part.state` (`SEGMENTS AT BYTES`) and resumes at the saved segment. Each chunk or segment is tried up to 3 times (1 s, then 3 s pause). When the server answers 429 or 503, bld-dl waits as long as its `Retry-After` header asks (default 5 s, at most 60 s) and says so. Large direct files are streamed to disk in 256 KiB pieces, so memory stays flat whatever the file size. Progress lines show the average speed, e.g. `bld-dl: 20 / 26 MiB, 8.1 MB/s`.
 
 Exit codes: `0` ok, `1` network/HTTP/write error, `2` bad usage (https only), `3` no media found, `4` encrypted HLS, `5` size cap hit.
 
@@ -47,7 +47,7 @@ HLS output is MPEG-TS written in playlist order. Remux if you want MP4: `ffmpeg 
 | Merging separate video and audio | Not in bld-dl; the `dl` wrapper does it with ffmpeg |
 | Cookies, logins, private links | Deliberately excluded because of unaudited TLS |
 | `http://` | Refused on purpose |
-| Resume of HLS streams and of small single-response files | Only large direct files (ranged) resume |
+| Resume of small single-response files | Only large direct files (ranged) and HLS streams resume |
 | Bandwidth cap, subtitles, metadata | Not implemented |
 
 Caps: 1 GiB per file, 8 GiB per HLS stream.

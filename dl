@@ -34,8 +34,8 @@ url=$1; [ -n "$url" ] || { echo "$USAGE"; exit 2; }; shift
 out=; [ "$1" = -o ] && out=$2
 ytdlp(){ if [ -n "$out" ]; then yt-dlp -o "$out" "$url"; else yt-dlp "$url"; fi; }
 
-# run_bdl SRC FILE: bld-dl SRC into FILE, watching FILE, FILE.part and the atomic temp file for growth.
-run_bdl(){
+# run_bdl_once SRC FILE: bld-dl SRC into FILE, watching FILE, FILE.part and the atomic temp file for growth.
+run_bdl_once(){
   local src=$1 f=$2 d b last=-1 idle=0 now
   d=$(dirname -- "$f"); b=$(basename -- "$f")
   bld-dl "$src" -o "$f" --no-page >/dev/null 2>&1 & local pid=$!
@@ -46,14 +46,20 @@ run_bdl(){
     if [ "$now" -gt "$last" ]; then last=$now; idle=0; else idle=$((idle + 1)); fi
     if [ "$idle" -ge "$STALL" ]; then
       kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
-      rm -f "$d"/."$b".blood-tmp-* "$f.part" "$f.part.state" 2>/dev/null
+      rm -f "$d"/."$b".blood-tmp-* 2>/dev/null   # keep FILE.part and its state so the retry resumes
       echo "dl: bld-dl stalled for ${STALL}s" >&2; return 124
     fi
   done
-  wait "$pid"; local rc=$?
-  # dl falls back to yt-dlp on failure, so do not leave bld-dl's partial file behind
-  [ $rc = 0 ] || rm -f "$f.part" "$f.part.state" 2>/dev/null
-  return $rc
+  wait "$pid"
+}
+
+# run_bdl SRC FILE: run_bdl_once, and on failure one more time. bld-dl resumes from the kept FILE.part,
+# so a dropped connection costs the missing part, not the whole download. Partials are removed only
+# when both tries fail (dl then falls back to yt-dlp, which must not find a half file).
+run_bdl(){
+  run_bdl_once "$1" "$2" && return 0
+  [ "${DL_RETRY:-1}" = 1 ] && [ -e "$2.part" ] && { echo "dl: bld-dl failed, retrying once (resumes)" >&2; run_bdl_once "$1" "$2" && return 0; }
+  rm -f "$2.part" "$2.part.state" 2>/dev/null; return 1
 }
 
 # hybrid: yt-dlp extracts once, bld-dl downloads video and audio in parallel, ffmpeg merges.

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.8 - 2026-12-31
+- New: HLS downloads resume. `NAME.part.state` holds `SEGMENTS AT BYTES`, saved after each batch; running the same command again continues at segment AT (`resuming at segment N/M`). A state written for a different playlist size, or larger than the `.part` file, is ignored. `--no-resume` starts over. The `.part` is cut back to the saved size first, so bytes from an unfinished batch are never kept. Tested: killed at segment 6 and at segment 40 (twice in a row), resumed each time, output byte-identical to an uninterrupted run (181 segments, 52 MB).
+- `dl`: when bld-dl fails, `dl` runs it once more before falling back (bld-dl resumes from the kept partial file, so a dropped connection costs the missing part, not the whole download). The stall killer no longer deletes the partial file. `DL_RETRY=0` turns the retry off. Tested with a stand-in bld-dl that is killed on its first call: 2 calls, result 1800.06 s, no yt-dlp run.
+- Measured, not changed: direct file speed. 28 MB file, 5 alternating runs: curl 5.1-5.4 s, bld-dl `-j 8` 6.0-7.0 s, `-j 4` 6.1-6.9 s, `-j 2` 6.1-7.5 s. bld-dl is slower than curl on small files here because 10 MiB ranges on this server take 2-5 s each and three parallel ranges took 5.7 s (the server does not give more speed for parallel requests). The faster-than-curl claim is limited to HLS and to yt-dlp comparisons.
+- Tests: 12 unit tests (new: `parse_hls_state`). Smoke test: 28 checks (new: HLS killed run, resume, byte-identical, wrong-playlist state).
+
 ## 0.0.7 - 2026-12-31
 - New: `dl -f LINKS.txt` downloads a list, one link per line (blank lines and `#` comments skipped). Each link runs with stdin closed, a failure does not stop the rest, and the run ends with `done, N ok, M failed` and exit 1 if any failed.
 - New: `dl search:"words" -n COUNT` downloads the first COUNT YouTube search results (default 5, via `yt-dlp ytsearch`). `DL_DRY=1` prints the links without downloading.

@@ -21,6 +21,11 @@ dur=$($FFPROBE -v error -show_entries format=duration -of csv=p=0 "$T/h.ts"); aw
 $BDL --list https://developer.mozilla.org/en-US/docs/Web/HTML/Element/video 2>/dev/null | grep -q '\.mp4'; ok "--list finds mp4 in page" $?
 np(){ $BDL https://developer.mozilla.org/en-US/docs/Web/HTML/Element/video --no-page -o "$T/np" 2>/dev/null; [ $? = 3 ] && [ ! -e "$T/np" ]; }
 np || np || np; ok "--no-page refuses a page that has media links (rc 3)" $?
+# HLS resume: kill a run part-way, run again, result must equal an uninterrupted run
+timeout 8 $BDL $HLS -j 2 -o "$T/r.ts" 2>/dev/null; [ -s "$T/r.ts.part.state" ] && [ ! -e "$T/r.ts" ]; ok "hls killed run keeps .part and state" $?
+$BDL $HLS -j 2 -o "$T/r.ts" 2>&1 | grep -q 'resuming at segment'; ok "hls rerun resumes" $?
+cmp -s "$T/h.ts" "$T/r.ts" && [ ! -e "$T/r.ts.part.state" ]; ok "hls resumed file identical, state removed" $?
+printf '999 5 100\n' > "$T/s.ts.part.state"; $BDL $HLS -o "$T/s.ts" 2>/dev/null; cmp -s "$T/h.ts" "$T/s.ts"; ok "hls state for another playlist is ignored" $?
 $BDL --version 2>/dev/null | grep -q '^bld-dl [0-9]'; ok "--version prints the version (rc 0)" $?
 $BDL --help >/dev/null 2>&1; ok "--help exits 0" $?
 $BDL $MP4 --bogus -o "$T/b" 2>/dev/null; [ $? = 2 ] && [ ! -e "$T/b" ]; ok "unknown option refused (rc 2), nothing downloaded" $?

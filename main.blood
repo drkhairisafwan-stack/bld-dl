@@ -217,6 +217,16 @@ fn save_state(path: str, total: u64, have: u64) needs { std.sys.Fs } fails { std
     std.sys.Fs.write_atomic(path, std.bytes.of_str("${total} ${have}\n"))?
 }
 
+/// HLS state text `SEGS AT BYTES`: (AT, BYTES) when it matches a playlist of `nsegs` segments, else (0, 0).
+pub fn parse_hls_state(s: str, nsegs: u64) -> (u64, u64) {
+    let p = s.trim().split(" ")
+    if p.len() != 3 { return (0, 0) }
+    let n = p[0].parse_u64() ?? 0
+    let at = p[1].parse_u64() ?? std.u64.MAX
+    let by = p[2].parse_u64() ?? 0
+    if n != nsegs || at == 0 || at > nsegs || by == 0 { (0, 0) } else { (at, by) }
+}
+
 /// Total size from a `Content-Range: bytes a-b/total` header, 0 when absent.
 pub fn range_total(h: str) -> u64 {
     digits_after(h, "/")
@@ -339,32 +349,46 @@ fn download(url: str, out: str, depth: u64, workers: u64, resume: bool) -> u8 ne
         }
         let name = if out.is_empty() { default_name(url, true) } else { out.clone() }
         let part = "${name}.part"
-        std.sys.Fs.write(part, [])?
-        let fd = std.sys.Fs.open(part, std.sys.OpenHow.Append)?
+        let state = "${part}.state"
+        let fd = std.sys.Fs.open(part, std.sys.OpenHow.ReadWriteCreate)?
         defer std.sys.Fs.close_quiet(move fd)
+        let z: (u64, u64) = (0, 0)
+        let (at0, by0) = if resume { parse_hls_state(read_state(state), segs.len()) } else { z }
+        let total: u64 = by0
+        let at: u64 = at0
+        if by0 > std.sys.Fs.size(fd)? {
+            total = 0
+            at = 0
+        }
+        // drop anything written after the last saved batch
+        std.sys.Fs.truncate(fd, total)?
+        if at > 0 {
+            std.sys.Stdio.eprintln("bld-dl: resuming at segment ${at}/${segs.len()}")
+        }
         let began = std.sys.Clock.now()
-        let total: u64 = 0
-        let at: u64 = 0
+        let from = total
         while at < segs.len() {
             let n = std.num.min(workers, segs.len() - at)
             let base = at
             let got = std.tasks.all_n(n, n, |k| { try fetch_seg(segs[base + k].clone()) })?
             for g in got {
                 if g.is_empty() {
-                    std.sys.Stdio.eprintln("bld-dl: segment failed (HTTP error or empty), aborting")
+                    std.sys.Stdio.eprintln("bld-dl: segment failed (HTTP error or empty), aborting; ${at}/${segs.len()} segments kept in ${part}, run the same command again to resume")
                     return 1
                 }
-                std.sys.Fs.write_all(fd, g)?
+                std.sys.Fs.write_at(fd, total, g)?
                 total += g.len()
             }
             at += n
+            std.sys.Fs.write_atomic(state, std.bytes.of_str("${segs.len()} ${at} ${total}\n"))?
             if total > MAX_TOTAL {
                 std.sys.Stdio.eprintln("bld-dl: over 8 GiB, stopping (use yt-dlp)")
                 return 5
             }
-            std.sys.Stdio.eprintln("bld-dl: segment ${at}/${segs.len()}, ${speed_str(total, std.sys.Clock.now() - began)} MB/s")
+            std.sys.Stdio.eprintln("bld-dl: segment ${at}/${segs.len()}, ${speed_str(total - from, std.sys.Clock.now() - began)} MB/s")
         }
         std.sys.Fs.rename(part, name)?
+        std.sys.Fs.remove(state)?
         std.sys.Stdio.eprintln("bld-dl: wrote ${name} (${total} bytes)")
         return 0
     }
@@ -456,7 +480,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
         } else if a == "--no-resume" {
             resume = false
         } else if a == "--version" {
-            info = "bld-dl 0.0.7"
+            info = "bld-dl 0.0.8"
         } else if a == "-h" || a == "--help" {
             info = USAGE
         } else if a.starts_with("-") && a.len() > 1 {
@@ -480,7 +504,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
         return 2
     }
     try {
-        provide { std.tasks.PoolTasks, http.DnsLookup, Ipv4First, tls.Unaudited, http.Client.Live, http.Client.Redirects(http.RedirectConfig {}), http.Client.DefaultHeader("user-agent", "Mozilla/5.0 (X11; Linux x86_64) bld-dl/0.0.7") } {
+        provide { std.tasks.PoolTasks, http.DnsLookup, Ipv4First, tls.Unaudited, http.Client.Live, http.Client.Redirects(http.RedirectConfig {}), http.Client.DefaultHeader("user-agent", "Mozilla/5.0 (X11; Linux x86_64) bld-dl/0.0.8") } {
             if list {
                 let found = find_media(fetch(url)?.text()?)
                 for u in found {
@@ -586,4 +610,13 @@ test "ipv4_first keeps order within each family" {
     assert got[1] == "172.66.147.243"
     assert got[2] == "2606:4700::1"
     assert got[3] == "::1"
+}
+
+test "parse_hls_state accepts only a state that matches the playlist" {
+    assert parse_hls_state("181 40 9000000\n", 181) == (40, 9000000)
+    assert parse_hls_state("181 40 9000000", 180) == (0, 0)
+    assert parse_hls_state("181 0 0", 181) == (0, 0)
+    assert parse_hls_state("181 182 5", 181) == (0, 0)
+    assert parse_hls_state("junk", 181) == (0, 0)
+    assert parse_hls_state("", 181) == (0, 0)
 }
