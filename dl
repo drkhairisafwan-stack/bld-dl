@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# dl URL [-o FILE]: bdl for plain files / open m3u8 (fast), yt-dlp for everything else or when bdl can't.
+FF=$HOME/.hermes/tools/ffmpeg-9.0.1-linux-x64/bin/ffmpeg; [ -x "$FF" ] || FF=ffmpeg
+url=$1; [ -n "$url" ] || { echo "usage: dl URL [-o FILE]"; exit 2; }; shift
+out=; [ "$1" = -o ] && out=$2
+ytdlp(){ if [ -n "$out" ]; then yt-dlp -o "$out" "$url"; else yt-dlp "$url"; fi; }
+case "${url%%\?*}" in
+  https://*.m3u8)
+    ts=$(mktemp --suffix=.ts); name=${out:-$(basename "${url%%\?*}" .m3u8).mp4}
+    if bdl "$url" -o "$ts" 2>/dev/null && "$FF" -v error -y -i "$ts" -c copy "$name"; then rm -f "$ts"; echo "dl: $name (bdl)"; exit 0; fi
+    rm -f "$ts"; echo "dl: bdl could not do it, using yt-dlp" >&2; ytdlp ;;
+  https://*.mp4|https://*.webm|https://*.m4a|https://*.mp3|https://*.mkv)
+    name=${out:-$(basename "${url%%\?*}")}
+    if bdl "$url" -o "$name" 2>/dev/null; then echo "dl: $name (bdl)"; exit 0; fi
+    echo "dl: bdl could not do it, using yt-dlp" >&2; ytdlp ;;
+  *) ytdlp ;;
+esac

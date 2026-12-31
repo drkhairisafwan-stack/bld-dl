@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# bdl smoke test: needs network, curl, ffprobe. Usage: ./smoke.sh [path-to-bdl]
+BDL=${1:-./bdl}; FFPROBE=${FFPROBE:-ffprobe}; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+pass=0; fail=0
+ok(){ if [ "$2" = 0 ]; then echo "PASS $1"; pass=$((pass+1)); else echo "FAIL $1"; fail=$((fail+1)); fi; }
+MP4=https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4
+HLS=https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_4x3/gear1/prog_index.m3u8
+BASE=${HLS%/*}/
+
+$BDL $MP4 -o "$T/a.mp4" 2>/dev/null; ok "direct mp4 runs" $?
+curl -sL -o "$T/c.mp4" $MP4; cmp -s "$T/a.mp4" "$T/c.mp4"; ok "direct mp4 identical to curl" $?
+$FFPROBE -v error -show_entries format=duration -of csv=p=0 "$T/a.mp4" | grep -q .; ok "direct mp4 probes" $?
+
+s=$(date +%s.%N); $BDL $HLS -o "$T/h.ts" 2>/dev/null; ok "hls runs" $?; e=$(date +%s.%N)
+echo "     hls time $(printf '%.1f' "$(echo "$e - $s" | bc)")s"
+urls=$(curl -s $HLS | grep -v '^#' | sed "s|^|$BASE|" | tr '\n' ' ')
+curl -s $urls > "$T/c.ts"; cmp -s "$T/h.ts" "$T/c.ts"; ok "hls identical to curl concat (order kept)" $?
+$BDL $HLS -j 3 -o "$T/h3.ts" 2>/dev/null; cmp -s "$T/h.ts" "$T/h3.ts"; ok "hls -j 3 identical to -j 16" $?
+dur=$($FFPROBE -v error -show_entries format=duration -of csv=p=0 "$T/h.ts"); awk "BEGIN{exit !($dur>1790 && $dur<1810)}"; ok "hls duration ~1800s ($dur)" $?
+
+$BDL --list https://developer.mozilla.org/en-US/docs/Web/HTML/Element/video 2>/dev/null | grep -q '\.mp4'; ok "--list finds mp4 in page" $?
+$BDL http://example.com/a.mp4 2>/dev/null; [ $? = 2 ]; ok "http:// refused (rc 2)" $?
+$BDL https://example.com/ -o "$T/x" 2>/dev/null; [ $? = 3 ]; ok "page without media (rc 3)" $?
+$BDL https://example.com/nope.mp4 2>/dev/null; [ $? = 1 ]; ok "404 (rc 1)" $?
+$BDL https://example.invalid/a.mp4 2>/dev/null; [ $? = 1 ]; ok "dns failure (rc 1)" $?
+$BDL https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4 -o /nonexistent/dir/x.mp4 2>/dev/null; [ $? = 1 ]; ok "unwritable output (rc 1)" $?
+echo "passed=$pass failed=$fail"; [ $fail = 0 ]

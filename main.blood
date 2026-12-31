@@ -1,0 +1,317 @@
+/// bdl: small video downloader in Blood. Direct media files, HLS (m3u8) playlists, and pages that embed a media URL.
+/// Not a yt-dlp replacement: no site extractors, no DRM, no encrypted HLS, no signature solving. `dl` falls back to yt-dlp.
+/// usage: bdl https://URL [-o FILE] [-j N] [--list]
+namespace blood_dl
+
+const MAX_BYTES: u64 = 1_073_741_824
+const MAX_TOTAL: u64 = 8_589_934_592
+
+fn origin(base: str) -> str {
+    let s = base.find("://") ?? 0
+    let e = base.find_from("/", s + 3) ?? base.len()
+    base[0..e].clone()
+}
+
+fn dir_of(base: str) -> str {
+    let q = base.find("?") ?? base.len()
+    let b = base[0..q].clone()
+    let i: u64 = b.len()
+    let cut: u64 = 0
+    let found = false
+    while i > 0 && !found {
+        i -= 1
+        if b.byte(i) == 47 {
+            cut = i + 1
+            found = true
+        }
+    }
+    b[0..cut].clone()
+}
+
+/// Resolve a playlist/page reference against the URL it came from.
+pub fn resolve(base: str, r: str) -> str {
+    if r.starts_with("http://") || r.starts_with("https://") {
+        return r.clone()
+    }
+    if r.starts_with("//") {
+        return "https:${r}"
+    }
+    if r.starts_with("/") {
+        return "${origin(base)}${r}"
+    }
+    "${dir_of(base)}${r}"
+}
+
+fn digits_after(line: str, tag: str) -> u64 {
+    let at = line.find(tag) ?? line.len()
+    let i = at + tag.len()
+    let n: u64 = 0
+    while i < line.len() && line.byte(i) >= 48 && line.byte(i) <= 57 {
+        n = n * 10 + (line.byte(i) - 48).to_u64()
+        i += 1
+    }
+    n
+}
+
+/// Master playlist: URL of the highest-BANDWIDTH variant, or "" when `text` is a media playlist.
+pub fn best_variant(text: str, base: str) -> str {
+    let best = ""
+    let best_bw: u64 = 0
+    let want = false
+    let bw: u64 = 0
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("#EXT-X-STREAM-INF") {
+            want = true
+            bw = digits_after(line, "BANDWIDTH=")
+        } else if want && !line.is_empty() && !line.starts_with("#") {
+            if best.is_empty() || bw > best_bw {
+                best = resolve(base, line)
+                best_bw = bw
+            }
+            want = false
+        }
+    }
+    best
+}
+
+/// Media playlist: absolute segment URLs in order (fMP4 init segment first).
+pub fn segments(text: str, base: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("#EXT-X-MAP:") {
+            let a = line.find("URI=\"") ?? line.len()
+            if a < line.len() {
+                let s = a + 5
+                let e = line.find_from("\"", s) ?? line.len()
+                out.push(resolve(base, line[s..e].clone()))
+            }
+        } else if !line.is_empty() && !line.starts_with("#") {
+            out.push(resolve(base, line))
+        }
+    }
+    out
+}
+
+fn is_media(u: str) -> bool {
+    u.contains(".m3u8") || u.contains(".mp4") || u.contains(".webm") || u.contains(".mp3") || u.contains(".m4a")
+}
+
+fn url_end(b: u8) -> bool {
+    b == 34 || b == 39 || b == 32 || b == 60 || b == 62 || b == 10 || b == 13 || b == 92
+}
+
+/// Media URLs in page source, in order, deduplicated (handles JSON-escaped `\/` and `\u0026`).
+pub fn find_media(html: str) -> Vec<str> {
+    let h = html.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while pos < h.len() {
+        let hit = h.find_from("http", pos) ?? h.len()
+        if hit >= h.len() {
+            pos = h.len()
+        } else {
+            let e = hit
+            while e < h.len() && !url_end(h.byte(e)) {
+                e += 1
+            }
+            let u = h[hit..e].clone()
+            if (u.starts_with("http://") || u.starts_with("https://")) && is_media(u) && !out.contains(u) {
+                out.push(u)
+            }
+            pos = if e > hit + 4 { e } else { hit + 4 }
+        }
+    }
+    out
+}
+
+fn is_hls(url: str, ctype: str) -> bool {
+    ctype.contains("mpegurl") || url.contains(".m3u8")
+}
+
+fn is_media_type(url: str, ctype: str) -> bool {
+    ctype.starts_with("video/") || ctype.starts_with("audio/") || ctype.contains("octet-stream") || (is_media(url) && !ctype.contains("html"))
+}
+
+fn default_name(url: str, hls: bool) -> str {
+    if hls {
+        return "video.ts"
+    }
+    let q = url.find("?") ?? url.len()
+    let d = dir_of(url)
+    let name = url[d.len()..q].clone()
+    if name.is_empty() || !name.contains(".") { "video.mp4" } else { name }
+}
+
+fn fetch(url: str) -> http.ClientResponse needs { http.Client } fails { http.ClientError } {
+    http.Client.execute(http.ClientRequest.get(url).with_max_response_bytes(MAX_BYTES).with_timeout(http.ClientTimeout { total_ms: 1_800_000, idle_ms: 60_000 }))?
+}
+
+fn fetch_seg(url: str) -> Vec<u8> needs { http.Client } fails { http.ClientError } {
+    let first: Vec<u8> = try { ok_bytes(url)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => [] }
+    if !first.is_empty() { first } else { ok_bytes(url)? }
+}
+
+/// Body of a 2xx response; an error status yields an empty body so the caller retries then fails.
+fn ok_bytes(url: str) -> Vec<u8> needs { http.Client } fails { http.ClientError } {
+    let r = fetch(url)?
+    if r.status >= 200 && r.status < 300 { r.bytes().to_vec() } else { [] }
+}
+
+fn download(url: str, out: str, depth: u64, workers: u64) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { http.ClientError, std.sys.IoError } {
+    let r = fetch(url)?
+    if r.status < 200 || r.status >= 300 {
+        std.sys.Stdio.eprintln("bdl: HTTP ${r.status}")
+        return 1
+    }
+    let ctype = r.header("content-type") ?? ""
+    if is_hls(url, ctype) {
+        let text = r.text()?
+        if text.contains("#EXT-X-KEY") && !text.contains("METHOD=NONE") {
+            std.sys.Stdio.eprintln("bdl: encrypted HLS, not supported (use yt-dlp)")
+            return 4
+        }
+        let variant = best_variant(text, url)
+        if !variant.is_empty() {
+            return download(variant, out, depth, workers)?
+        }
+        let segs = segments(text, url)
+        if segs.is_empty() {
+            std.sys.Stdio.eprintln("bdl: playlist has no segments")
+            return 3
+        }
+        let name = if out.is_empty() { default_name(url, true) } else { out.clone() }
+        std.sys.Fs.write(name, [])?
+        let fd = std.sys.Fs.open(name, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let total: u64 = 0
+        let at: u64 = 0
+        while at < segs.len() {
+            let n = std.num.min(workers, segs.len() - at)
+            let base = at
+            let got = std.tasks.all_n(n, n, |k| { try fetch_seg(segs[base + k].clone()) })?
+            for g in got {
+                if g.is_empty() {
+                    std.sys.Stdio.eprintln("bdl: segment failed (HTTP error or empty), aborting")
+                    return 1
+                }
+                std.sys.Fs.write_all(fd, g)?
+                total += g.len()
+            }
+            at += n
+            if total > MAX_TOTAL {
+                std.sys.Stdio.eprintln("bdl: over 8 GiB, stopping (use yt-dlp)")
+                return 5
+            }
+            std.sys.Stdio.eprintln("bdl: segment ${at}/${segs.len()}")
+        }
+        std.sys.Stdio.eprintln("bdl: wrote ${name} (${total} bytes)")
+        return 0
+    }
+    if is_media_type(url, ctype) {
+        let name = if out.is_empty() { default_name(url, false) } else { out.clone() }
+        std.sys.Fs.write_atomic(name, r.bytes())?
+        std.sys.Stdio.eprintln("bdl: wrote ${name} (${r.bytes().len()} bytes)")
+        return 0
+    }
+    if depth >= 1 {
+        std.sys.Stdio.eprintln("bdl: no media at ${url}")
+        return 3
+    }
+    let found = find_media(r.text()?)
+    if found.is_empty() {
+        std.sys.Stdio.eprintln("bdl: no media URL found in page (try yt-dlp)")
+        return 3
+    }
+    std.sys.Stdio.eprintln("bdl: found ${found.len()} media URL(s); using ${found[0]}")
+    download(found[0].clone(), out, depth + 1, workers)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let args = std.os.args()
+    let url = ""
+    let out = ""
+    let list = false
+    let jobs: u64 = 8
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-o" && i + 1 < args.len() {
+            out = args[i + 1].clone()
+            i += 1
+        } else if a == "-j" && i + 1 < args.len() {
+            jobs = std.num.min(64, std.num.max(1, args[i + 1].parse_u64() ?? 8))
+            i += 1
+        } else if a == "--list" {
+            list = true
+        } else {
+            url = a
+        }
+        i += 1
+    }
+    if !url.starts_with("https://") {
+        std.sys.Stdio.eprintln("usage: bdl https://URL [-o FILE] [-j N] [--list]   (https only)")
+        return 2
+    }
+    try {
+        provide { std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live, http.Client.Redirects(http.RedirectConfig {}), http.Client.DefaultHeader("user-agent", "Mozilla/5.0 (X11; Linux x86_64) bdl/0.0.1") } {
+            if list {
+                let found = find_media(fetch(url)?.text()?)
+                for u in found {
+                    std.sys.Stdio.write_out(std.bytes.of_str("${u}\n"))?
+                }
+                return if found.is_empty() { 3 } else { 0 }
+            }
+            return download(url, out, 0, jobs)?
+        }
+    } catch {
+        http.ClientError.Request { kind, .. } => {
+            std.sys.Stdio.eprintln("bdl: request failed: ${std.text.show(kind)}")
+            1
+        },
+        http.ClientError.Response { status, .. } => {
+            std.sys.Stdio.eprintln("bdl: HTTP ${status}")
+            1
+        },
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("bdl: cannot write ${p}")
+            1
+        },
+    }
+}
+
+test "resolve handles absolute, protocol-relative, root and relative" {
+    assert resolve("https://a.com/x/y.m3u8?t=1", "https://b.com/z.ts") == "https://b.com/z.ts"
+    assert resolve("https://a.com/x/y.m3u8", "//c.com/z.ts") == "https://c.com/z.ts"
+    assert resolve("https://a.com/x/y.m3u8", "/z.ts") == "https://a.com/z.ts"
+    assert resolve("https://a.com/x/y.m3u8?t=a/b", "seg1.ts") == "https://a.com/x/seg1.ts"
+}
+
+test "master playlist picks highest bandwidth" {
+    let m = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2400000\nhigh/index.m3u8\n"
+    assert best_variant(m, "https://a.com/v/master.m3u8") == "https://a.com/v/high/index.m3u8"
+}
+
+test "media playlist is not a master and lists segments in order" {
+    let p = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\ns1.m4s\n#EXTINF:4,\ns2.m4s\n#EXT-X-ENDLIST\n"
+    assert best_variant(p, "https://a.com/v/p.m3u8") == ""
+    let s = segments(p, "https://a.com/v/p.m3u8")
+    assert s.len() == 3
+    assert s[0] == "https://a.com/v/init.mp4"
+    assert s[2] == "https://a.com/v/s2.m4s"
+}
+
+test "find_media unescapes json and dedupes" {
+    let h = "<video src=\"https://cdn.x.com/a.mp4?k=1&amp;e=2\"></video> {\"u\":\"https:\\/\\/cdn.x.com\\/s.m3u8\"} <a href=\"https://x.com/page\"> https://cdn.x.com/a.mp4?k=1&e=2"
+    let f = find_media(h)
+    assert f.len() == 2
+    assert f[0] == "https://cdn.x.com/a.mp4?k=1&e=2"
+    assert f[1] == "https://cdn.x.com/s.m3u8"
+}
+
+test "default names" {
+    assert default_name("https://a.com/v/clip.mp4?x=1", false) == "clip.mp4"
+    assert default_name("https://a.com/v/watch", false) == "video.mp4"
+    assert default_name("https://a.com/v/i.m3u8", true) == "video.ts"
+}
