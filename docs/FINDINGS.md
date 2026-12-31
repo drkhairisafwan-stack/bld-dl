@@ -55,7 +55,8 @@ All numbers: HP Pavilion 14 (i5-1155G7, 8 threads, 7.5 GB RAM), Linux Mint 22.3,
 ## Update 2026-12-31 (0.0.2): ranged parallel download
 
 - Test: 275,524,128 B file on download.blender.org, single run each. curl 43.3 s / 14 MB RSS; bdl `-j 8` 36.8 s / 332 MB RSS. Output byte-identical (`cmp`).
-- Gain is about 15% on this link; it is a single run on a link where one stream already gets ~8 MB/s, so treat it as indicative only. Memory is about 23x curl's, so for big files bdl trades RAM for speed. Reducing chunk size or writing chunks as they arrive is future work.
+- A second run of the same test took 41.2 s / 356 MB, so two runs give 36.8 and 41.2 s against one curl run of 43.3 s: a gain of 5-15%, within network noise. Not a proven speed-up.
+- Gain is about 15% at best on this link; it is a single run on a link where one stream already gets ~8 MB/s, so treat it as indicative only. Memory is about 23x curl's, so for big files bdl trades RAM for speed. Reducing chunk size or writing chunks as they arrive is future work.
 - A first attempt with 4 MiB chunks got HTTP 429 (rate limit) from the host after many earlier test runs from the same IP; 16 MiB chunks complete. Parallel ranges can trigger limits on some hosts; use `-j 1` or yt-dlp then.
 - Extra requests per file: 1 + ceil(size/16 MiB).
 - Claim C3 (low memory) now applies to small files and HLS only, not to large ranged downloads.

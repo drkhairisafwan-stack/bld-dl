@@ -49,7 +49,7 @@ Machine: HP Pavilion 14, i5-1155G7 (8 threads), Linux 7.0, home broadband. Media
 | Direct MP4: peak RSS | 8 MB | 78 MB | |
 | HLS, 181 segments, 52 MB: time | 7-13 s (8 jobs), noisy | 16.1 s default, 10.8-12.6 s with `-N 8` | bdl serial (`-j 1`): 126 s |
 | HLS: peak RSS | 25-35 MB | 96-107 MB | |
-| Direct 275 MB file: time / peak RSS | 36.8 s / 332 MB | not measured | curl 43.3 s / 14 MB; single run |
+| Direct 275 MB file: time / peak RSS | 36.8-41.2 s / 332-356 MB | not measured | curl 43.3 s / 14 MB (one run); gain is within noise |
 
 Claims are limited to what [docs/FINDINGS.md](docs/FINDINGS.md) supports. Output was byte-identical to curl on both direct and HLS (ordered concat) tests.
 
