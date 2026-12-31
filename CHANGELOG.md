@@ -8,6 +8,7 @@
 - Retries: chunks and HLS segments are tried 3 times, with 1 s then 3 s pauses (`backoff_ms`). A short disk write counts as a failed chunk.
 - On abort, the message says how much is kept in `NAME.part` and that rerunning resumes.
 - Progress lines show average speed: `A / B MiB, S MB/s` and `segment a/b, S MB/s`.
+- `dl` wrapper: the stall check now counts disk blocks of `FILE`, `FILE.part` and the temp file (it watched only `FILE`, so any bld-dl download over 45 s would have been killed); bld-dl's partial files are removed when `dl` falls back to yt-dlp.
 - Tests: 11 unit tests (new: `parse_state`, `backoff_ms`, `speed_str`, `retry_after_ms`). Smoke test: 17 checks (new: multi-chunk file, resume from state file, no final file on failure).
 
 ## 0.0.4 - 2026-12-31

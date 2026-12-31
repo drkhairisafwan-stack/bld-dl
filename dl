@@ -12,22 +12,26 @@ url=$1; [ -n "$url" ] || { echo "usage: dl URL [-o FILE]"; exit 2; }; shift
 out=; [ "$1" = -o ] && out=$2
 ytdlp(){ if [ -n "$out" ]; then yt-dlp -o "$out" "$url"; else yt-dlp "$url"; fi; }
 
-# run_bdl SRC FILE: bld-dl SRC into FILE, watching FILE and its atomic temp file for growth.
+# run_bdl SRC FILE: bld-dl SRC into FILE, watching FILE, FILE.part and the atomic temp file for growth.
 run_bdl(){
   local src=$1 f=$2 d b last=-1 idle=0 now
   d=$(dirname -- "$f"); b=$(basename -- "$f")
   bld-dl "$src" -o "$f" --no-page >/dev/null 2>&1 & local pid=$!
   while kill -0 "$pid" 2>/dev/null; do
     sleep 1
-    now=$(cat "$f" "$d"/."$b".blood-tmp-* 2>/dev/null | wc -c)
+    # disk blocks actually written (FILE.part is filled out of order, so its apparent size can jump ahead)
+    now=$(stat -c %b -- "$f" "$f.part" "$d"/."$b".blood-tmp-* 2>/dev/null | awk '{s+=$1} END{print s+0}')
     if [ "$now" -gt "$last" ]; then last=$now; idle=0; else idle=$((idle + 1)); fi
     if [ "$idle" -ge "$STALL" ]; then
       kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
-      rm -f "$d"/."$b".blood-tmp-* 2>/dev/null
+      rm -f "$d"/."$b".blood-tmp-* "$f.part" "$f.part.state" 2>/dev/null
       echo "dl: bld-dl stalled for ${STALL}s" >&2; return 124
     fi
   done
-  wait "$pid"
+  wait "$pid"; local rc=$?
+  # dl falls back to yt-dlp on failure, so do not leave bld-dl's partial file behind
+  [ $rc = 0 ] || rm -f "$f.part" "$f.part.state" 2>/dev/null
+  return $rc
 }
 
 # hybrid: yt-dlp extracts once, bld-dl downloads video and audio in parallel, ffmpeg merges.
