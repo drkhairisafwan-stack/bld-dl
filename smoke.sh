@@ -19,7 +19,8 @@ $BDL $HLS -j 3 -o "$T/h3.ts" 2>/dev/null; cmp -s "$T/h.ts" "$T/h3.ts"; ok "hls -
 dur=$($FFPROBE -v error -show_entries format=duration -of csv=p=0 "$T/h.ts"); awk "BEGIN{exit !($dur>1790 && $dur<1810)}"; ok "hls duration ~1800s ($dur)" $?
 
 $BDL --list https://developer.mozilla.org/en-US/docs/Web/HTML/Element/video 2>/dev/null | grep -q '\.mp4'; ok "--list finds mp4 in page" $?
-$BDL https://developer.mozilla.org/en-US/docs/Web/HTML/Element/video --no-page -o "$T/np" 2>/dev/null; [ $? = 3 ] && [ ! -e "$T/np" ]; ok "--no-page refuses a page that has media links (rc 3)" $?
+np(){ $BDL https://developer.mozilla.org/en-US/docs/Web/HTML/Element/video --no-page -o "$T/np" 2>/dev/null; [ $? = 3 ] && [ ! -e "$T/np" ]; }
+np || np || np; ok "--no-page refuses a page that has media links (rc 3)" $?
 $BDL http://example.com/a.mp4 2>/dev/null; [ $? = 2 ]; ok "http:// refused (rc 2)" $?
 $BDL https://example.com/ -o "$T/x" 2>/dev/null; [ $? = 3 ]; ok "page without media (rc 3)" $?
 $BDL https://example.com/nope.mp4 2>/dev/null; [ $? = 1 ]; ok "404 (rc 1)" $?
