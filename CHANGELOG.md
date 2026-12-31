@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.7 - 2026-12-31
+- New: `dl -f LINKS.txt` downloads a list, one link per line (blank lines and `#` comments skipped). Each link runs with stdin closed, a failure does not stop the rest, and the run ends with `done, N ok, M failed` and exit 1 if any failed.
+- New: `dl search:"words" -n COUNT` downloads the first COUNT YouTube search results (default 5, via `yt-dlp ytsearch`). `DL_DRY=1` prints the links without downloading.
+- Fix: `dl` now fetches `.ogg` and `.mov` links directly with bld-dl (they went through the slower yt-dlp lookup first).
+- Tested: list of 3 (comment, good, 404, good): 2 ok, 1 failed, rc 1; search "AI Microdrama" -n 5 gave 5 links; "me at the zoo" downloaded and probed at 19.0 s. Smoke test: 24 checks (new: list with a bad link, missing list file, bad `-n`, search).
+- Not changed: bld-dl itself (only `--version` and the user-agent show 0.0.7).
+
 ## 0.0.6 - 2026-12-31
 - New: `--version` and `-h`/`--help` (exit 0). Before, `--help` printed usage and exited 2.
 - Fix: unknown options (e.g. `--bogus`, `-x`) are refused with exit 2. Before, they were taken as the URL, so a typo silently changed which link was downloaded.

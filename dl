@@ -8,7 +8,29 @@
 # DL_HYBRID=0 turns the hybrid path off.
 FF=$HOME/.hermes/tools/ffmpeg-9.0.1-linux-x64/bin/ffmpeg; [ -x "$FF" ] || FF=ffmpeg
 STALL=${DL_STALL:-45}
-url=$1; [ -n "$url" ] || { echo "usage: dl URL [-o FILE]"; exit 2; }; shift
+USAGE='usage: dl URL [-o FILE] | dl -f LINKS.txt | dl search:"words" [-n COUNT]'
+# batch: -f FILE (one link per line, blank lines and # comments skipped) or search:WORDS [-n COUNT, default 5].
+# Links run one after another, each with stdin closed; exit 1 if any failed, with a summary.
+if [ "$1" = -f ] || [[ "$1" == search:* ]]; then
+  if [ "$1" = -f ]; then
+    [ -r "$2" ] || { echo "dl: cannot read ${2:-<no file>}" >&2; exit 2; }
+    mapfile -t links < <(grep -v -E '^[[:space:]]*(#|$)' "$2")
+  else
+    n=5; [ "$2" = -n ] && n=$3
+    [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] || { echo "dl: -n needs a number" >&2; exit 2; }
+    mapfile -t links < <(yt-dlp --no-warnings --flat-playlist --print url "ytsearch$n:${1#search:}" </dev/null 2>/dev/null)
+  fi
+  [ "${#links[@]}" -gt 0 ] || { echo "dl: no links found" >&2; exit 1; }
+  [ "${DL_DRY:-0}" = 1 ] && { printf '%s\n' "${links[@]}"; exit 0; }
+  ok=0; bad=()
+  for i in "${!links[@]}"; do
+    echo "dl: [$((i+1))/${#links[@]}] ${links[$i]}"
+    if "$0" "${links[$i]}" </dev/null; then ok=$((ok+1)); else bad+=("${links[$i]}"); fi
+  done
+  echo "dl: done, $ok ok, ${#bad[@]} failed"; [ "${#bad[@]}" -eq 0 ] || { printf 'dl: failed: %s\n' "${bad[@]}" >&2; exit 1; }
+  exit 0
+fi
+url=$1; [ -n "$url" ] || { echo "$USAGE"; exit 2; }; shift
 out=; [ "$1" = -o ] && out=$2
 ytdlp(){ if [ -n "$out" ]; then yt-dlp -o "$out" "$url"; else yt-dlp "$url"; fi; }
 
@@ -74,7 +96,7 @@ case "${url%%\?*}" in
     ts=$(mktemp --suffix=.ts); name=${out:-$(basename "${url%%\?*}" .m3u8).mp4}
     if run_bdl "$url" "$ts" && "$FF" -v error -y -i "$ts" -c copy "$name"; then rm -f "$ts"; echo "dl: $name (bld-dl)"; exit 0; fi
     rm -f "$ts"; echo "dl: bld-dl could not do it, using yt-dlp" >&2; ytdlp ;;
-  https://*.mp4|https://*.webm|https://*.m4a|https://*.mp3|https://*.mkv)
+  https://*.mp4|https://*.webm|https://*.m4a|https://*.mp3|https://*.mkv|https://*.ogg|https://*.mov)
     name=${out:-$(basename "${url%%\?*}")}
     if run_bdl "$url" "$name"; then echo "dl: $name (bld-dl)"; exit 0; fi
     rm -f "$name"; echo "dl: not a plain file, asking yt-dlp to find the media" >&2

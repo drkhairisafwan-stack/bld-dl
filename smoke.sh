@@ -34,4 +34,11 @@ $BDL $OGG -o "$T/r.ogg" 2>"$T/r.err"; grep -q resuming "$T/r.err" && cmp -s "$T/
 $BDL https://example.com/nope.mp4 -o "$T/nf.mp4" 2>/dev/null; [ ! -e "$T/nf.mp4" ] && [ ! -e "$T/nf.mp4.part" ]; ok "failure leaves no final file" $?
 $BDL https://example.invalid/a.mp4 2>/dev/null; [ $? = 1 ]; ok "dns failure (rc 1)" $?
 $BDL https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4 -o /nonexistent/dir/x.mp4 2>/dev/null; [ $? = 1 ]; ok "unwritable output (rc 1)" $?
+# dl wrapper: batch file with a comment, a good link and a bad link
+DLD=$(cd "$(dirname "$BDL")" && pwd); DL=$DLD/dl
+printf '# c\n\nhttps://download.blender.org/peach/trailer/trailer_400p.ogg\nhttps://download.blender.org/nonexist-zzz.mp4\n' > "$T/l.txt"
+( cd "$T" && PATH="$DLD:$PATH" "$DL" -f l.txt >/dev/null 2>&1 ); [ $? = 1 ] && [ -s "$T/trailer_400p [trailer_400p].ogg" -o -s "$T/trailer_400p.ogg" ]; ok "dl -f: good link kept, bad link makes rc 1" $?
+"$DL" -f "$T/none.txt" 2>/dev/null; [ $? = 2 ]; ok "dl -f missing file (rc 2)" $?
+"$DL" search:x -n abc 2>/dev/null; [ $? = 2 ]; ok "dl search -n not a number (rc 2)" $?
+DL_DRY=1 "$DL" search:"me at the zoo" -n 1 2>/dev/null | grep -q '^https://www.youtube.com/watch'; ok "dl search finds a link" $?
 echo "passed=$pass failed=$fail"; [ $fail = 0 ]
