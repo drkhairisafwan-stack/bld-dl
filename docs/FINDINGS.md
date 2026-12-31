@@ -67,3 +67,14 @@ All numbers: HP Pavilion 14 (i5-1155G7, 8 threads, 7.5 GB RAM), Linux Mint 22.3,
 - Not fixed in 0.0.3: it needs a resolver option in Blood's `http` package (A-first, or a per-record timeout). Workaround: use yt-dlp for such hosts (the `dl` wrapper now gives bld-dl a time limit and then falls back).
 - The mux link is left out of `urls.txt` because the comparison would measure the DNS fault, not the downloaders.
 - A chunk-size experiment (8 and 4 MiB) was discarded: three of four runs failed at once from a test-setup fault, and the one finished run wrote only 209,715,200 of 275,524,128 bytes. 16 MiB stays.
+
+## Update 2026-12-31 (0.0.4): real YouTube videos, three bugs fixed
+
+Full tables and method: [YOUTUBE_TOP10.md](YOUTUBE_TOP10.md).
+
+- **C7 (new, moderate):** for YouTube, "yt-dlp extracts, bld-dl downloads" was faster than yt-dlp alone at best quality on 5 of 5 videos (1.02x-1.65x, 1.34x total, one run each), and at 360p on 9 of 10 (1.19x total; the 106-minute video was 0.88x). Extraction (7-12 s, about 400 MB RAM, yt-dlp's JavaScript challenge solving) is a fixed cost the hybrid cannot remove, so short videos gain little and the memory advantage disappears on YouTube.
+- **YouTube throttling (fixed):** googlevideo answered a 10 MiB range in 3.7 s, a 16 MiB range in 19.6 s, and a request without a range at about 25 KB/s. Chunk size is now 10 MiB, the same as yt-dlp's `http_chunk_size` for YouTube.
+- **IPv6 connect (fixed in bld-dl):** the HTTP client does not fall back between address families, so a broken IPv6 route made hosts fail. bld-dl now orders resolved addresses IPv4 first. The separate slow-AAAA DNS stall (0.0.3 note) is inside Blood's resolver and is only partly helped: the mux test stream now downloads (64 MB in 120 s) instead of stalling at 0 bytes, but every new connection still waits on the slow lookup.
+- **Page scanning (fixed for `dl`):** scanning an HTML page takes the first media link, which can be a small preview. `dl` now runs bld-dl with `--no-page` and gives pages to yt-dlp's extractor.
+- **Rate limits:** after about 5 GB from one IP in a few hours, YouTube asked both tools to sign in. Not a tool difference; heavy batches need spacing.
+- **Small files on other sites:** the hybrid was slower (6.2 s vs 4.4 s on a 5.2 MB Commons video) because of two program start-ups.

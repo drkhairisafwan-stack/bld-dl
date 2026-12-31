@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.4 - 2026-12-31
+- Fix: range chunks are now 10 MiB (was 16 MiB). YouTube's media servers throttle larger range requests; one 24 MB video took 324 s before and 3.3 s after. Also lowers peak memory on large files.
+- Fix: IPv4 addresses are tried first (`Ipv4First` resolver layer). On a network with a broken IPv6 route, `example.com` failed after a 15 s connect timeout; now 0.15 s.
+- New: `--no-page` refuses HTML pages instead of scanning them for media links.
+- `dl`: site links (YouTube etc.) now use yt-dlp only to extract media URLs; bld-dl downloads video and audio in parallel, ffmpeg merges without re-encoding. Playlists, live streams, DASH manifests, failures and stalls still go to yt-dlp. `DL_HYBRID=0` turns this off.
+- New test: top 10 AI videos on YouTube this week, `docs/YOUTUBE_TOP10.md`, with `yt_bench.py` and `yt_best_bench.sh`. Best quality, 5 videos: 244 s vs 328 s for yt-dlp (1.34x), all durations match. 360p, 10 videos: 216 s vs 257 s (1.19x), all byte-identical.
+- Smoke test: 14 checks (added `--no-page`).
+
 ## 0.0.3 - 2026-12-31
 - Renamed from `bdl` to `bld-dl` (binary, repo, docs).
 - `compare.py` + `urls.txt`: runs every link through bld-dl and yt-dlp and writes `docs/COMPARISON.md` (time, peak RSS, bytes, ffprobe duration, speedup).

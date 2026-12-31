@@ -2,7 +2,7 @@
 
 A fast, small downloader written in [Blood](https://github.com/anomalyco/blood). It is a **companion to yt-dlp, not a replacement**: it does the cases it supports (direct files, open HLS streams) faster and with less memory, and tells you to use yt-dlp for everything else.
 
-Status: **0.0.3, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
+Status: **0.0.4, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
 
 ## Install
 
@@ -20,6 +20,7 @@ bld-dl https://host/video.mp4 -o video.mp4      # direct file
 bld-dl https://host/stream.m3u8 -o video.ts     # HLS: best variant, parallel segments
 bld-dl https://host/stream.m3u8 -j 4 -o v.ts    # choose parallelism (1-64, default 8)
 bld-dl https://host/page --list                 # print media URLs found in the page source
+bld-dl https://host/x.webm --no-page -o x.webm  # never scan an HTML page; exit 3 instead
 ```
 
 Exit codes: `0` ok, `1` network/HTTP/write error, `2` bad usage (https only), `3` no media found, `4` encrypted HLS, `5` size cap hit.
@@ -32,7 +33,7 @@ HLS output is MPEG-TS written in playlist order. Remux if you want MP4: `ffmpeg 
 |---|---|
 | Site extractors (YouTube, TikTok, Facebook, Instagram, ...) | Out of scope; yt-dlp has thousands |
 | Encrypted HLS (AES-128, DRM), DASH | Not implemented (exit 4) |
-| Merging separate video and audio | Not implemented |
+| Merging separate video and audio | Not in bld-dl; the `dl` wrapper does it with ffmpeg |
 | Cookies, logins, private links | Deliberately excluded because of unaudited TLS |
 | `http://` | Refused on purpose |
 | Resume, rate limit, subtitles, metadata | Not implemented |
@@ -53,6 +54,22 @@ Machine: HP Pavilion 14, i5-1155G7 (8 threads), Linux 7.0, home broadband. Media
 
 Claims are limited to what [docs/FINDINGS.md](docs/FINDINGS.md) supports. Output was byte-identical to curl on both direct and HLS (ordered concat) tests.
 
+## One command for any link: `dl`
+
+`dl` (shell script in this repo, needs bld-dl, yt-dlp and ffmpeg) picks the path for you:
+
+| Link | Path |
+|---|---|
+| Direct `.mp4/.webm/.m4a/.mp3/.mkv`, open `.m3u8` | bld-dl alone |
+| Site page (YouTube etc.), single video | yt-dlp extracts the media URLs, bld-dl downloads video and audio in parallel, ffmpeg merges (no re-encode) |
+| Playlist, live, DASH manifest, any failure, or no progress for 45 s (`DL_STALL`) | plain yt-dlp |
+
+```sh
+dl "https://www.youtube.com/watch?v=..."     # hybrid
+dl https://host/video.mp4 -o v.mp4           # bld-dl
+DL_HYBRID=0 dl "https://..."                 # always plain yt-dlp for site links
+```
+
 ## Compare with yt-dlp on your own links
 
 ```sh
@@ -60,6 +77,8 @@ Claims are limited to what [docs/FINDINGS.md](docs/FINDINGS.md) supports. Output
 ```
 
 Latest results: [docs/COMPARISON.md](docs/COMPARISON.md).
+
+Real-world test, top 10 AI videos on YouTube this week (yt-dlp extracts, bld-dl downloads): [docs/YOUTUBE_TOP10.md](docs/YOUTUBE_TOP10.md). Best quality: 1.34x faster in total over 5 videos; 360p: 1.19x over 10, all byte-identical.
 
 ## Develop
 
