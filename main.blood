@@ -1,11 +1,12 @@
-/// bld-dl: small video downloader in Blood. Direct media files, HLS (m3u8) playlists, and pages that embed a media URL.
-/// Not a yt-dlp replacement: no site extractors, no DRM (HLS AES-128 only, decrypted by openssl), no signature solving. `dl` falls back to yt-dlp.
-/// usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H "Name: value"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE] [--limit-rate RATE]
+/// bld-dl: small video downloader in Blood. Direct media files, HLS (m3u8) playlists, static DASH (.mpd), and pages that embed a media URL.
+/// Separate video and audio (DASH, HLS with an audio rendition, or `--audio URL`) are merged with `ffmpeg -c copy`.
+/// Not a yt-dlp replacement: no site extractors, no DRM (HLS AES-128 only, decrypted by openssl; no live DASH), no signature solving. `dl` falls back to yt-dlp.
+/// usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H "Name: value"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE] [--limit-rate RATE] [--audio AUDIO_URL] [--no-merge] [--keep-parts] [--merge-format mp4|mkv]
 namespace blood_dl
 
 const MAX_BYTES: u64 = 1_073_741_824
 const CHUNK: u64 = 10_485_760
-const USAGE: str = "usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H \"Name: value\"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE] [--limit-rate RATE] [--version]   (http:// or https://)"
+const USAGE: str = "usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H \"Name: value\"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE] [--limit-rate RATE] [--audio AUDIO_URL] [--no-merge] [--keep-parts] [--merge-format mp4|mkv] [--version]   (http:// or https://)"
 const MAX_TOTAL: u64 = 8_589_934_592
 
 fn origin(base: str) -> str {
@@ -97,7 +98,7 @@ pub fn segments(text: str, base: str) -> Vec<str> {
 }
 
 fn is_media(u: str) -> bool {
-    u.contains(".m3u8") || u.contains(".mp4") || u.contains(".webm") || u.contains(".mp3") || u.contains(".m4a")
+    u.contains(".m3u8") || u.contains(".mp4") || u.contains(".webm") || u.contains(".mp3") || u.contains(".m4a") || u.contains(".mpd")
 }
 
 fn url_end(b: u8) -> bool {
@@ -166,7 +167,7 @@ fn default_name(url: str, hls: bool) -> str {
     if name.is_empty() || !name.contains(".") { "video.mp4" } else { name }
 }
 
-const DEFAULT_UA: str = "Mozilla/5.0 (X11; Linux x86_64) bld-dl/0.2.0"
+const DEFAULT_UA: str = "Mozilla/5.0 (X11; Linux x86_64) bld-dl/0.3.0"
 
 /// One request header.
 pub struct Header { name: str, value: str }
@@ -547,7 +548,7 @@ fn ok_bytes(url: str, o: Opts) -> Vec<u8> needs { http.Client, std.sys.Clock } f
 fn first_fetch(url: str, o: Opts) -> http.ClientResponse needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
     let r = fetch_range(url, 0, CHUNK - 1, o)?
     let ctype = r.header("content-type") ?? ""
-    if r.status == 206 && !(is_media_type(url, ctype) && !is_hls(url, ctype)) { fetch(url, o)? } else { r }
+    if r.status == 206 && !(is_media_type(url, ctype) && !is_hls(url, ctype) && !is_dash(url, ctype)) { fetch(url, o)? } else { r }
 }
 
 /// Value of attribute `name` in an HLS tag line ("" when absent); a quoted value loses its quotes.
@@ -834,7 +835,755 @@ fn load_keys(segs: Vec<Seg>, o: Opts) -> (Vec<str>, str) needs { http.Client, st
     (out, "")
 }
 
-fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, rate: u64, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
+/// AUDIO group named by the best (highest BANDWIDTH, first on a tie) variant of a master playlist, "" when it has none.
+pub fn best_variant_group(text: str) -> str {
+    let best = ""
+    let best_bw: u64 = 0
+    let seen = false
+    let want = false
+    let bw: u64 = 0
+    let grp = ""
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("#EXT-X-STREAM-INF") {
+            want = true
+            bw = digits_after(line, "BANDWIDTH=")
+            grp = attr(line, "AUDIO")
+        } else if want && !line.is_empty() && !line.starts_with("#") {
+            if !seen || bw > best_bw {
+                best = grp.clone()
+                best_bw = bw
+                seen = true
+            }
+            want = false
+        }
+    }
+    best
+}
+
+/// Media playlist URL of the audio rendition of `group`: the `DEFAULT=YES` one that has a URI, else the first one with a URI. "" when there is none.
+pub fn audio_rendition(text: str, base: str, group: str) -> str {
+    if group.is_empty() { return "" }
+    let first = ""
+    let dflt = ""
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("#EXT-X-MEDIA:") && attr(line, "TYPE") == "AUDIO" && attr(line, "GROUP-ID") == group {
+            let u = attr(line, "URI")
+            if !u.is_empty() {
+                if first.is_empty() { first = resolve(base, u) }
+                if dflt.is_empty() && attr(line, "DEFAULT") == "YES" { dflt = resolve(base, u) }
+            }
+        }
+    }
+    if dflt.is_empty() { first } else { dflt }
+}
+
+/// File name (without extension) of a URL's last path segment, "" when there is none.
+fn url_stem(url: str) -> str {
+    let q = url.find("?") ?? url.len()
+    let d = dir_of(url)
+    let name = if d.len() <= q { url[d.len()..q].clone() } else { "" }
+    let i: u64 = name.len()
+    let cut: u64 = name.len()
+    let found = false
+    while i > 0 && !found {
+        i -= 1
+        if name.byte(i) == 46 {
+            cut = i
+            found = true
+        }
+    }
+    if cut == 0 { name.clone() } else { name[0..cut].clone() }
+}
+
+/// Default name of a merged file: the URL's file name with the container extension, or `video.<fmt>`.
+pub fn merge_name(url: str, fmt: str) -> str {
+    let s = url_stem(url)
+    if s.is_empty() { "video.${fmt}" } else { "${s}.${fmt}" }
+}
+
+// ---------------------------------------------------------------- DASH (static MPD)
+
+/// One XML element, flat and in document order. Node 0 is a dummy root that is its own parent; `text` is the trimmed text right after the start tag.
+pub struct XNode { name: str, attrs: str, parent: u64, text: str }
+
+fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn xml_unescape(s: str) -> str {
+    s.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+fn local_name(n: str) -> str {
+    let c = n.find(":") ?? n.len()
+    if c < n.len() { n[c + 1..n.len()].clone() } else { n.clone() }
+}
+
+fn has_at(t: str, i: u64, pat: str) -> bool {
+    if i + pat.len() > t.len() { return false }
+    let k: u64 = 0
+    while k < pat.len() {
+        if t.byte(i + k) != pat.byte(k) { return false }
+        k += 1
+    }
+    true
+}
+
+/// Value of attribute `name` in the attribute text of a tag ("" when absent), entities decoded.
+pub fn xattr(attrs: str, name: str) -> str {
+    let n = attrs.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ws(attrs.byte(i)) { i += 1 }
+        let s = i
+        while i < n && attrs.byte(i) != 61 && !is_ws(attrs.byte(i)) { i += 1 }
+        let key = attrs[s..i].clone()
+        while i < n && is_ws(attrs.byte(i)) { i += 1 }
+        if i < n && attrs.byte(i) == 61 {
+            i += 1
+            while i < n && is_ws(attrs.byte(i)) { i += 1 }
+            if i < n && (attrs.byte(i) == 34 || attrs.byte(i) == 39) {
+                let q = attrs.byte(i)
+                let vs = i + 1
+                i = vs
+                while i < n && attrs.byte(i) != q { i += 1 }
+                if key == name { return xml_unescape(attrs[vs..i].clone()) }
+                i += 1
+            }
+        }
+    }
+    ""
+}
+
+/// Scan XML into a flat node list. Declarations, comments, CDATA and DOCTYPE are skipped; namespace prefixes are dropped from element names.
+pub fn xml_nodes(t: str) -> Vec<XNode> {
+    let out: Vec<XNode> = []
+    out.push(XNode { name: "#root", attrs: "", parent: 0, text: "" })
+    let stack: Vec<u64> = [0]
+    let pending = false
+    let pname = ""
+    let pattrs = ""
+    let pparent: u64 = 0
+    let ptext = ""
+    let n = t.len()
+    let i: u64 = 0
+    while i < n {
+        if t.byte(i) != 60 {
+            let e = t.find_from("<", i) ?? n
+            ptext = t[i..e].trim().clone()
+            i = e
+        } else {
+            if pending {
+                out.push(XNode { name: pname.clone(), attrs: pattrs.clone(), parent: pparent, text: xml_unescape(ptext) })
+                pending = false
+            }
+            ptext = ""
+            if has_at(t, i, "<?") {
+                i = (t.find_from("?>", i) ?? n) + 2
+            } else if has_at(t, i, "<!--") {
+                i = (t.find_from("-->", i) ?? n) + 3
+            } else if has_at(t, i, "<![CDATA[") {
+                i = (t.find_from("]]>", i) ?? n) + 3
+            } else if has_at(t, i, "<!") {
+                i = (t.find_from(">", i) ?? n) + 1
+            } else if has_at(t, i, "</") {
+                if stack.len() > 1 { stack.truncate(stack.len() - 1) }
+                i = (t.find_from(">", i) ?? n) + 1
+            } else {
+                let j = i + 1
+                while j < n && !is_ws(t.byte(j)) && t.byte(j) != 47 && t.byte(j) != 62 { j += 1 }
+                let k = j
+                let quote: u8 = 0
+                while k < n && (quote != 0 || t.byte(k) != 62) {
+                    let b = t.byte(k)
+                    if quote != 0 {
+                        if b == quote { quote = 0 }
+                    } else if b == 34 || b == 39 {
+                        quote = b
+                    }
+                    k += 1
+                }
+                let raw = t[j..k].trim().clone()
+                let selfclose = raw.len() > 0 && raw.byte(raw.len() - 1) == 47
+                pname = local_name(t[i + 1..j].clone())
+                pattrs = if selfclose { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+                pparent = stack[stack.len() - 1]
+                pending = true
+                if !selfclose { stack.push(out.len()) }
+                i = k + 1
+            }
+        }
+    }
+    if pending {
+        out.push(XNode { name: pname.clone(), attrs: pattrs.clone(), parent: pparent, text: xml_unescape(ptext) })
+    }
+    out
+}
+
+/// Indices of the children of node `p` called `name`, in order.
+fn kids(nodes: Vec<XNode>, p: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 1
+    while i < nodes.len() {
+        if nodes[i].parent == p && nodes[i].name == name { out.push(i) }
+        i += 1
+    }
+    out
+}
+
+fn first_kid(nodes: Vec<XNode>, p: u64, name: str) -> u64 {
+    let k = kids(nodes, p, name)
+    if k.is_empty() { 0 } else { k[0] }
+}
+
+/// The first child called `name` of node `idx` or of its nearest ancestor that has one; 0 when there is none.
+pub fn near(nodes: Vec<XNode>, idx: u64, name: str) -> u64 {
+    let a = idx
+    while a != 0 {
+        let k = first_kid(nodes, a, name)
+        if k != 0 { return k }
+        a = nodes[a].parent
+    }
+    0
+}
+
+pub fn mpd_is_dynamic(nodes: Vec<XNode>) -> bool {
+    let m = first_kid(nodes, 0, "MPD")
+    m != 0 && lower(xattr(nodes[m].attrs, "type")) == "dynamic"
+}
+
+/// Presentation length in ms: the MPD's mediaPresentationDuration, else the first Period's duration, else 0.
+pub fn mpd_total_ms(nodes: Vec<XNode>) -> u64 {
+    let m = first_kid(nodes, 0, "MPD")
+    if m == 0 { return 0 }
+    let t = iso_ms(xattr(nodes[m].attrs, "mediaPresentationDuration"))
+    if t > 0 { return t }
+    let p = first_kid(nodes, m, "Period")
+    if p == 0 { 0 } else { iso_ms(xattr(nodes[p].attrs, "duration")) }
+}
+
+/// ISO 8601 duration (`PnDTnHnMn.nS`, also W) in milliseconds; years and months are not counted; 0 when `s` is not a duration.
+pub fn iso_ms(s: str) -> u64 {
+    let t = s.trim()
+    if !t.starts_with("P") { return 0 }
+    let total: u64 = 0
+    let in_time = false
+    let num: u64 = 0
+    let frac: u64 = 0
+    let fdig: u64 = 0
+    let dot = false
+    let i: u64 = 1
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == 84 {
+            in_time = true
+        } else if b >= 48 && b <= 57 {
+            if dot {
+                if fdig < 3 {
+                    frac = frac * 10 + (b - 48).to_u64()
+                    fdig += 1
+                }
+            } else {
+                num = num * 10 + (b - 48).to_u64()
+            }
+        } else if b == 46 || b == 44 {
+            dot = true
+        } else {
+            while dot && fdig < 3 {
+                frac = frac * 10
+                fdig += 1
+            }
+            let unit: u64 = if b == 68 { 86_400_000 } else if b == 87 { 604_800_000 } else if b == 72 { 3_600_000 } else if b == 77 && in_time { 60_000 } else if b == 83 { 1000 } else { 0 }
+            total += num * unit + frac * unit / 1000
+            num = 0
+            frac = 0
+            fdig = 0
+            dot = false
+        }
+        i += 1
+    }
+    total
+}
+
+/// One Representation: `node` and `set` are node indices (set is 0 without an AdaptationSet); `kind` is "video", "audio" or "".
+pub struct Rep { node: u64, set: u64, id: str, bw: u64, width: u64, height: u64, kind: str }
+
+fn own_or_set(nodes: Vec<XNode>, rep: u64, set: u64, name: str) -> str {
+    let v = xattr(nodes[rep].attrs, name)
+    if v.is_empty() && set != 0 { xattr(nodes[set].attrs, name) } else { v }
+}
+
+fn enclosing(nodes: Vec<XNode>, idx: u64, name: str) -> u64 {
+    let a = nodes[idx].parent
+    while a != 0 && nodes[a].name != name { a = nodes[a].parent }
+    a
+}
+
+/// Every Representation of the manifest with its media kind (mimeType, then contentType, then size or codecs).
+pub fn mpd_reps(nodes: Vec<XNode>) -> Vec<Rep> {
+    let out: Vec<Rep> = []
+    let i: u64 = 1
+    while i < nodes.len() {
+        if nodes[i].name == "Representation" {
+            let set = enclosing(nodes, i, "AdaptationSet")
+            let width = own_or_set(nodes, i, set, "width").parse_u64() ?? 0
+            let height = own_or_set(nodes, i, set, "height").parse_u64() ?? 0
+            let mime = lower(own_or_set(nodes, i, set, "mimeType"))
+            let ctype = lower(own_or_set(nodes, i, set, "contentType"))
+            let codecs = lower(own_or_set(nodes, i, set, "codecs"))
+            let kind = if mime.starts_with("video") || ctype == "video" {
+                "video"
+            } else if mime.starts_with("audio") || ctype == "audio" {
+                "audio"
+            } else if !mime.is_empty() || !ctype.is_empty() {
+                ""
+            } else if width > 0 || height > 0 {
+                "video"
+            } else if codecs.starts_with("mp4a") || codecs.starts_with("opus") || codecs.starts_with("ac-3") || codecs.starts_with("ec-3") || codecs.starts_with("flac") || codecs.starts_with("vorbis") {
+                "audio"
+            } else {
+                ""
+            }
+            out.push(Rep { node: i, set: set, id: xattr(nodes[i].attrs, "id"), bw: own_or_set(nodes, i, set, "bandwidth").parse_u64() ?? 0, width: width, height: height, kind: kind })
+        }
+        i += 1
+    }
+    out
+}
+
+/// Index into `reps` of the best Representation of `kind`: video by height then bandwidth, audio by bandwidth; the first wins a tie.
+pub fn pick_best(reps: Vec<Rep>, kind: str) -> Option<u64> {
+    let best: u64 = 0
+    let have = false
+    let i: u64 = 0
+    while i < reps.len() {
+        if reps[i].kind == kind {
+            let better = if !have {
+                true
+            } else if kind == "video" {
+                reps[i].height > reps[best].height || (reps[i].height == reps[best].height && reps[i].bw > reps[best].bw)
+            } else {
+                reps[i].bw > reps[best].bw
+            }
+            if better {
+                best = i
+                have = true
+            }
+        }
+        i += 1
+    }
+    if have { .Some(best) } else { .None }
+}
+
+/// True when a ContentProtection element sits on the Representation or on an element above it (its AdaptationSet, Period, MPD).
+pub fn has_protection(nodes: Vec<XNode>, rep: u64) -> bool {
+    let i: u64 = 1
+    while i < nodes.len() {
+        if nodes[i].name == "ContentProtection" {
+            let p = nodes[i].parent
+            let a = rep
+            while a != 0 {
+                if a == p { return true }
+                a = nodes[a].parent
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Base URL of a node: the manifest URL, then every BaseURL from the MPD down to the node, each resolved against the one before.
+pub fn base_chain(nodes: Vec<XNode>, idx: u64, mpd_url: str) -> str {
+    let chain: Vec<u64> = []
+    let a = idx
+    while a != 0 {
+        chain.push(a)
+        a = nodes[a].parent
+    }
+    let base = mpd_url.clone()
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        let b = first_kid(nodes, chain[k], "BaseURL")
+        if b != 0 && !nodes[b].text.is_empty() { base = resolve(base, nodes[b].text.clone()) }
+    }
+    base
+}
+
+fn pad_num(v: u64, width: u64) -> str {
+    let s = "${v}"
+    while s.len() < width { s = "0${s}" }
+    s
+}
+
+/// Expand a DASH template: `$RepresentationID$`, `$Number$`, `$Time$`, `$Bandwidth$`, each with an optional `%0Nd` width; `$$` is a dollar sign, unknown names stay as they are.
+pub fn expand(tpl: str, id: str, number: u64, time: u64, bw: u64) -> str {
+    let out = ""
+    let n = tpl.len()
+    let i: u64 = 0
+    while i < n {
+        if tpl.byte(i) != 36 {
+            let e = tpl.find_from("$", i) ?? n
+            out = "${out}${tpl[i..e].clone()}"
+            i = e
+        } else {
+            let e = tpl.find_from("$", i + 1) ?? n
+            if e >= n {
+                out = "${out}${tpl[i..n].clone()}"
+                i = n
+            } else if e == i + 1 {
+                out = "${out}${tpl[i..i + 1].clone()}"
+                i = e + 1
+            } else {
+                let tok = tpl[i + 1..e].clone()
+                let pc = tok.find("%") ?? tok.len()
+                let name = tok[0..pc].clone()
+                let width = if pc < tok.len() { digits_after(tok[pc + 1..tok.len()].clone(), "0") } else { 0 }
+                if name == "RepresentationID" {
+                    out = "${out}${id}"
+                } else if name == "Number" {
+                    out = "${out}${pad_num(number, width)}"
+                } else if name == "Time" {
+                    out = "${out}${pad_num(time, width)}"
+                } else if name == "Bandwidth" {
+                    out = "${out}${pad_num(bw, width)}"
+                } else {
+                    out = "${out}${tpl[i..e + 1].clone()}"
+                }
+                i = e + 1
+            }
+        }
+    }
+    out
+}
+
+/// Start time and number of one segment.
+pub struct Tm { t: u64, n: u64 }
+
+/// Segments of a SegmentTimeline: `t` defaults to where the previous S ended, `r` is the number of extra repeats.
+pub fn timeline_times(nodes: Vec<XNode>, tl: u64, start_number: u64) -> Vec<Tm> {
+    let out: Vec<Tm> = []
+    let cur: u64 = 0
+    let num = start_number
+    for s in kids(nodes, tl, "S") {
+        let ts = xattr(nodes[s].attrs, "t")
+        if !ts.is_empty() { cur = ts.parse_u64() ?? cur }
+        let d = xattr(nodes[s].attrs, "d").parse_u64() ?? 0
+        let r = xattr(nodes[s].attrs, "r").parse_i64() ?? 0
+        if d > 0 {
+            let more: u64 = if r > 0 { std.num.min(r.to_u64(), 1_000_000) } else { 0 }
+            let k: u64 = 0
+            while k <= more {
+                out.push(Tm { t: cur, n: num })
+                cur += d
+                num += 1
+                k += 1
+            }
+        }
+    }
+    out
+}
+
+/// Where one Representation's media lives: `urls` in order (init segment first), or one file when `single`. `err` is set when it cannot be worked out.
+pub struct RepPlan { urls: Vec<str>, single: bool, err: str }
+
+const MAX_SEGMENTS: u64 = 200_000
+
+fn plan_err(msg: str) -> RepPlan {
+    RepPlan { urls: [], single: false, err: msg.clone() }
+}
+
+/// SegmentTemplate (timeline, or duration with the presentation length), SegmentList, or a plain/SegmentBase file at the BaseURL, in that order.
+pub fn rep_plan(nodes: Vec<XNode>, r: Rep, mpd_url: str, total_ms: u64) -> RepPlan {
+    let base = base_chain(nodes, r.node, mpd_url)
+    let urls: Vec<str> = []
+    let tpl = near(nodes, r.node, "SegmentTemplate")
+    let lst = near(nodes, r.node, "SegmentList")
+    if tpl != 0 {
+        let ta = nodes[tpl].attrs.clone()
+        let media = xattr(ta, "media")
+        let init = xattr(ta, "initialization")
+        let ts0 = xattr(ta, "timescale").parse_u64() ?? 1
+        let ts = if ts0 == 0 { 1 } else { ts0 }
+        let sn = xattr(ta, "startNumber").parse_u64() ?? 1
+        if media.is_empty() { return plan_err("SegmentTemplate has no media attribute") }
+        if !init.is_empty() { urls.push(resolve(base, expand(init, r.id, 0, 0, r.bw))) }
+        let tl = first_kid(nodes, tpl, "SegmentTimeline")
+        if tl != 0 {
+            for tm in timeline_times(nodes, tl, sn) {
+                urls.push(resolve(base, expand(media, r.id, tm.n, tm.t, r.bw)))
+            }
+        } else {
+            let d = xattr(ta, "duration").parse_u64() ?? 0
+            if d == 0 || total_ms == 0 { return plan_err("cannot tell how many segments ${r.id} has (need SegmentTimeline, or duration and mediaPresentationDuration)") }
+            let count = (total_ms * ts + d * 1000 - 1) / (d * 1000)
+            if count > MAX_SEGMENTS { return plan_err("too many segments (${count})") }
+            let k: u64 = 0
+            while k < count {
+                urls.push(resolve(base, expand(media, r.id, sn + k, k * d, r.bw)))
+                k += 1
+            }
+        }
+        if urls.len() > MAX_SEGMENTS { return plan_err("too many segments (${urls.len()})") }
+        return RepPlan { urls: urls, single: false, err: "" }
+    }
+    if lst != 0 {
+        let ini = first_kid(nodes, lst, "Initialization")
+        if ini != 0 {
+            let su = xattr(nodes[ini].attrs, "sourceURL")
+            if !su.is_empty() { urls.push(resolve(base, su)) }
+        }
+        for s in kids(nodes, lst, "SegmentURL") {
+            let m = xattr(nodes[s].attrs, "media")
+            if !m.is_empty() { urls.push(resolve(base, m)) }
+        }
+        if urls.is_empty() { return plan_err("SegmentList of ${r.id} has no segments") }
+        return RepPlan { urls: urls, single: false, err: "" }
+    }
+    if base != mpd_url {
+        urls.push(base.clone())
+        return RepPlan { urls: urls, single: true, err: "" }
+    }
+    plan_err("${r.id} has no SegmentTemplate, SegmentList or BaseURL")
+}
+
+/// Merge options: `--no-merge`, `--keep-parts`, `--merge-format` (mp4 or mkv).
+pub struct MergeOpts { no_merge: bool, keep: bool, fmt: str }
+
+/// Temp files of a two-track download, named after the output.
+fn video_part(name: str) -> str {
+    "${name}.video.part"
+}
+
+fn audio_part(name: str) -> str {
+    "${name}.audio.part"
+}
+
+/// `ffmpeg -c copy` of a video and an audio file into `tmp` (container `fmt`); true when ffmpeg ran and succeeded.
+fn run_ffmpeg(vp: str, ap: str, tmp: str, fmt: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args.push("-y")
+    cmd.args.push("-loglevel")
+    cmd.args.push("error")
+    cmd.args.push("-i")
+    cmd.args.push(vp.clone())
+    cmd.args.push("-i")
+    cmd.args.push(ap.clone())
+    cmd.args.push("-map")
+    cmd.args.push("0:v:0")
+    cmd.args.push("-map")
+    cmd.args.push("1:a:0")
+    cmd.args.push("-c")
+    cmd.args.push("copy")
+    cmd.args.push("-f")
+    cmd.args.push(if fmt == "mkv" { "matroska" } else { "mp4" })
+    cmd.args.push(tmp.clone())
+    let r = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
+    let zero = std.sys.Exit.Code { code: 0 }
+    r.status == zero
+}
+
+/// Turn the two temp files into `name.video` and `name.audio` (kept for the user); returns their names.
+fn keep_tracks(name: str, vp: str, ap: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kv = "${name}.video"
+    let ka = "${name}.audio"
+    std.sys.Fs.rename(vp, kv)?
+    std.sys.Fs.rename(ap, ka)?
+    (kv, ka)
+}
+
+/// Merge `vp` and `ap` into `name` with ffmpeg unless `--no-merge`. Exit 5 (files kept as `name.video` / `name.audio`) when ffmpeg is missing or fails.
+fn finish_merge(name: str, vp: str, ap: str, m: MergeOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    if m.no_merge {
+        let (kv, ka) = keep_tracks(name, vp, ap)?
+        std.sys.Stdio.eprintln("bld-dl: --no-merge: wrote ${kv} and ${ka}")
+        return 0
+    }
+    let tmp = "${name}.merge.tmp"
+    if !run_ffmpeg(vp, ap, tmp, m.fmt) {
+        rm_quiet(tmp)
+        let (kv, ka) = keep_tracks(name, vp, ap)?
+        std.sys.Stdio.eprintln("bld-dl: ffmpeg is missing or failed; the tracks are kept as ${kv} and ${ka} (merge: ffmpeg -i ${kv} -i ${ka} -c copy ${name})")
+        return 5
+    }
+    std.sys.Fs.rename(tmp, name)?
+    if m.keep {
+        let (kv, ka) = keep_tracks(name, vp, ap)?
+        std.sys.Stdio.eprintln("bld-dl: kept ${kv} and ${ka}")
+    } else {
+        rm_quiet(vp)
+        rm_quiet(ap)
+    }
+    std.sys.Stdio.eprintln("bld-dl: merged into ${name}")
+    0
+}
+
+/// Download `segs` in order, `workers` at a time, into `name` (through `name.part` and a state file, so an interrupted run resumes). `khex[i]` is the AES-128 key of segment i as hex, "" for a clear one.
+fn write_segments(segs: Vec<Seg>, khex: Vec<str>, name: str, workers: u64, resume: bool, rate: u64, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
+    let part = "${name}.part"
+    let state = "${part}.state"
+    let fd = std.sys.Fs.open(part, std.sys.OpenHow.ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let z: (u64, u64) = (0, 0)
+    let (at0, by0) = if resume { parse_hls_state(read_state(state), segs.len()) } else { z }
+    let total: u64 = by0
+    let at: u64 = at0
+    if by0 > std.sys.Fs.size(fd)? {
+        total = 0
+        at = 0
+    }
+    // drop anything written after the last saved batch
+    std.sys.Fs.truncate(fd, total)?
+    if at > 0 {
+        std.sys.Stdio.eprintln("bld-dl: resuming at segment ${at}/${segs.len()}")
+    }
+    let began = std.sys.Clock.now()
+    let from = total
+    while at < segs.len() {
+        let n = std.num.min(workers, segs.len() - at)
+        let base = at
+        let got = std.tasks.all_n(n, n, |k| { try fetch_seg_dec(segs[base + k].url.clone(), segs[base + k].iv.clone(), khex[base + k].clone(), "${part}.t${k}", o) })?
+        for g in got {
+            if g.is_empty() {
+                std.sys.Stdio.eprintln("bld-dl: segment failed (HTTP error, empty or decrypt error), aborting; ${at}/${segs.len()} segments kept in ${part}, run the same command again to resume")
+                return 1
+            }
+            std.sys.Fs.write_at(fd, total, g)?
+            total += g.len()
+        }
+        at += n
+        std.sys.Fs.write_atomic(state, std.bytes.of_str("${segs.len()} ${at} ${total}\n"))?
+        if total > MAX_TOTAL {
+            std.sys.Stdio.eprintln("bld-dl: over 8 GiB, stopping (use yt-dlp)")
+            return 5
+        }
+        throttle(total - from, rate, began)
+        std.sys.Stdio.eprintln("bld-dl: segment ${at}/${segs.len()}, ${speed_str(total - from, std.sys.Clock.now() - began)} MB/s")
+    }
+    std.sys.Fs.rename(part, name)?
+    std.sys.Fs.remove(state)?
+    std.sys.Stdio.eprintln("bld-dl: wrote ${name} (${total} bytes)")
+    0
+}
+
+/// A media playlist (`text`, fetched from `url`) into the file `name`: AES-128 is decrypted, SAMPLE-AES and other DRM refused (exit 4).
+fn hls_media(text: str, url: str, name: str, workers: u64, resume: bool, rate: u64, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
+    let plan = hls_plan(text, url)
+    if plan.drm {
+        std.sys.Stdio.eprintln("bld-dl: DRM/SAMPLE-AES HLS is not supported")
+        return 4
+    }
+    let segs = plan.segs
+    if segs.is_empty() {
+        std.sys.Stdio.eprintln("bld-dl: playlist has no segments")
+        return 3
+    }
+    let encrypted = false
+    let bad_iv = false
+    for s in segs {
+        if !s.key.is_empty() { encrypted = true }
+        if !s.iv.is_empty() && !valid_iv(s.iv) { bad_iv = true }
+    }
+    if bad_iv {
+        std.sys.Stdio.eprintln("bld-dl: playlist has an invalid IV (want 16 bytes of hex)")
+        return 4
+    }
+    if encrypted && !have_openssl() {
+        std.sys.Stdio.eprintln("bld-dl: encrypted HLS needs openssl")
+        return 4
+    }
+    let (khex, kerr) = load_keys(segs, o)?
+    if !kerr.is_empty() {
+        std.sys.Stdio.eprintln("bld-dl: ${kerr}")
+        return 4
+    }
+    write_segments(segs, khex, name, workers, resume, rate, o)?
+}
+
+fn is_dash(url: str, ctype: str) -> bool {
+    let q = url.find("?") ?? url.len()
+    ctype.contains("dash+xml") || url[0..q].ends_with(".mpd")
+}
+
+/// One DASH Representation into the file `dest`: a single file through `download`, else its segments in order.
+fn dash_track(nodes: Vec<XNode>, r: Rep, url: str, total_ms: u64, dest: str, workers: u64, resume: bool, rate: u64, m: MergeOpts, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
+    let p = rep_plan(nodes, r, url, total_ms)
+    if !p.err.is_empty() {
+        std.sys.Stdio.eprintln("bld-dl: ${p.err}")
+        return 3
+    }
+    if p.single {
+        return download(p.urls[0].clone(), dest, 1, workers, resume, rate, m, o)?
+    }
+    let segs: Vec<Seg> = []
+    let khex: Vec<str> = []
+    for u in p.urls {
+        segs.push(Seg { url: u.clone(), key: "", iv: "" })
+        khex.push("")
+    }
+    write_segments(segs, khex, dest, workers, resume, rate, o)?
+}
+
+/// Static, unencrypted DASH: best video and best audio Representation, downloaded and merged (one track alone is written as it is).
+fn download_dash(text: str, url: str, out: str, workers: u64, resume: bool, rate: u64, m: MergeOpts, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
+    let nodes = xml_nodes(text)
+    if first_kid(nodes, 0, "MPD") == 0 {
+        std.sys.Stdio.eprintln("bld-dl: not a DASH manifest")
+        return 3
+    }
+    if mpd_is_dynamic(nodes) {
+        std.sys.Stdio.eprintln("bld-dl: live DASH not supported")
+        return 4
+    }
+    let reps = mpd_reps(nodes)
+    let iv = pick_best(reps, "video")
+    let ia = pick_best(reps, "audio")
+    if iv.is_none() && ia.is_none() {
+        std.sys.Stdio.eprintln("bld-dl: no video or audio Representation in the manifest")
+        return 3
+    }
+    if (iv.is_some() && has_protection(nodes, reps[iv.unwrap_or(0)].node)) || (ia.is_some() && has_protection(nodes, reps[ia.unwrap_or(0)].node)) {
+        std.sys.Stdio.eprintln("bld-dl: DRM-protected DASH is not supported")
+        return 4
+    }
+    let total_ms = mpd_total_ms(nodes)
+    if iv.is_some() && ia.is_some() {
+        let v = reps[iv.unwrap_or(0)].clone()
+        let a = reps[ia.unwrap_or(0)].clone()
+        std.sys.Stdio.eprintln("bld-dl: DASH video ${v.id} (${v.width}x${v.height}, ${v.bw} bit/s) + audio ${a.id} (${a.bw} bit/s)")
+        let name = if out.is_empty() { merge_name(url, m.fmt) } else { out.clone() }
+        let vp = video_part(name)
+        let ap = audio_part(name)
+        let rc = dash_track(nodes, v, url, total_ms, vp, workers, resume, rate, m, o)?
+        if rc != 0 { return rc }
+        let rc2 = dash_track(nodes, a, url, total_ms, ap, workers, resume, rate, m, o)?
+        if rc2 != 0 { return rc2 }
+        return finish_merge(name, vp, ap, m)?
+    }
+    if iv.is_some() {
+        let v = reps[iv.unwrap_or(0)].clone()
+        return dash_track(nodes, v, url, total_ms, if out.is_empty() { merge_name(url, m.fmt) } else { out.clone() }, workers, resume, rate, m, o)?
+    }
+    let a = reps[ia.unwrap_or(0)].clone()
+    dash_track(nodes, a, url, total_ms, if out.is_empty() { merge_name(url, "m4a") } else { out.clone() }, workers, resume, rate, m, o)?
+}
+
+/// Two separate files (video, audio) into `name`: each goes to its own temp file, then ffmpeg merges them.
+fn download_pair(vurl: str, aurl: str, name: str, workers: u64, resume: bool, rate: u64, m: MergeOpts, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
+    let vp = video_part(name)
+    let ap = audio_part(name)
+    std.sys.Stdio.eprintln("bld-dl: video ${vurl}")
+    let rc = download(vurl, vp, 1, workers, resume, rate, m, o)?
+    if rc != 0 { return rc }
+    std.sys.Stdio.eprintln("bld-dl: audio ${aurl}")
+    let rc2 = download(aurl, ap, 1, workers, resume, rate, m, o)?
+    if rc2 != 0 { return rc2 }
+    finish_merge(name, vp, ap, m)?
+}
+
+fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, rate: u64, m: MergeOpts, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
     let t0 = std.sys.Clock.now()
     let r = first_fetch(url, o)?
     let tries: u64 = 1
@@ -853,82 +1602,17 @@ fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, rate: u6
         let text = r.text()?
         let variant = best_variant(text, url)
         if !variant.is_empty() {
-            return download(variant, out, depth, workers, resume, rate, o)?
-        }
-        let plan = hls_plan(text, url)
-        if plan.drm {
-            std.sys.Stdio.eprintln("bld-dl: DRM/SAMPLE-AES HLS is not supported")
-            return 4
-        }
-        let segs = plan.segs
-        if segs.is_empty() {
-            std.sys.Stdio.eprintln("bld-dl: playlist has no segments")
-            return 3
-        }
-        let encrypted = false
-        let bad_iv = false
-        for s in segs {
-            if !s.key.is_empty() { encrypted = true }
-            if !s.iv.is_empty() && !valid_iv(s.iv) { bad_iv = true }
-        }
-        if bad_iv {
-            std.sys.Stdio.eprintln("bld-dl: playlist has an invalid IV (want 16 bytes of hex)")
-            return 4
-        }
-        if encrypted && !have_openssl() {
-            std.sys.Stdio.eprintln("bld-dl: encrypted HLS needs openssl")
-            return 4
-        }
-        let (khex, kerr) = load_keys(segs, o)?
-        if !kerr.is_empty() {
-            std.sys.Stdio.eprintln("bld-dl: ${kerr}")
-            return 4
-        }
-        let name = if out.is_empty() { default_name(url, true) } else { out.clone() }
-        let part = "${name}.part"
-        let state = "${part}.state"
-        let fd = std.sys.Fs.open(part, std.sys.OpenHow.ReadWriteCreate)?
-        defer std.sys.Fs.close_quiet(move fd)
-        let z: (u64, u64) = (0, 0)
-        let (at0, by0) = if resume { parse_hls_state(read_state(state), segs.len()) } else { z }
-        let total: u64 = by0
-        let at: u64 = at0
-        if by0 > std.sys.Fs.size(fd)? {
-            total = 0
-            at = 0
-        }
-        // drop anything written after the last saved batch
-        std.sys.Fs.truncate(fd, total)?
-        if at > 0 {
-            std.sys.Stdio.eprintln("bld-dl: resuming at segment ${at}/${segs.len()}")
-        }
-        let began = std.sys.Clock.now()
-        let from = total
-        while at < segs.len() {
-            let n = std.num.min(workers, segs.len() - at)
-            let base = at
-            let got = std.tasks.all_n(n, n, |k| { try fetch_seg_dec(segs[base + k].url.clone(), segs[base + k].iv.clone(), khex[base + k].clone(), "${part}.t${k}", o) })?
-            for g in got {
-                if g.is_empty() {
-                    std.sys.Stdio.eprintln("bld-dl: segment failed (HTTP error, empty or decrypt error), aborting; ${at}/${segs.len()} segments kept in ${part}, run the same command again to resume")
-                    return 1
-                }
-                std.sys.Fs.write_at(fd, total, g)?
-                total += g.len()
+            let aurl = audio_rendition(text, url, best_variant_group(text))
+            if aurl.is_empty() {
+                return download(variant, out, depth, workers, resume, rate, m, o)?
             }
-            at += n
-            std.sys.Fs.write_atomic(state, std.bytes.of_str("${segs.len()} ${at} ${total}\n"))?
-            if total > MAX_TOTAL {
-                std.sys.Stdio.eprintln("bld-dl: over 8 GiB, stopping (use yt-dlp)")
-                return 5
-            }
-            throttle(total - from, rate, began)
-            std.sys.Stdio.eprintln("bld-dl: segment ${at}/${segs.len()}, ${speed_str(total - from, std.sys.Clock.now() - began)} MB/s")
+            let mname = if out.is_empty() { merge_name(url, m.fmt) } else { out.clone() }
+            return download_pair(variant, aurl, mname, workers, resume, rate, m, o)?
         }
-        std.sys.Fs.rename(part, name)?
-        std.sys.Fs.remove(state)?
-        std.sys.Stdio.eprintln("bld-dl: wrote ${name} (${total} bytes)")
-        return 0
+        return hls_media(text, url, if out.is_empty() { default_name(url, true) } else { out.clone() }, workers, resume, rate, o)?
+    }
+    if is_dash(url, ctype) {
+        return download_dash(r.text()?, url, out, workers, resume, rate, m, o)?
     }
     if is_media_type(url, ctype) {
         let name = if out.is_empty() { default_name(url, false) } else { out.clone() }
@@ -993,7 +1677,7 @@ fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, rate: u6
         return 3
     }
     std.sys.Stdio.eprintln("bld-dl: found ${found.len()} media URL(s); using ${found[0]}")
-    download(found[0].clone(), out, depth + 1, workers, resume, rate, o)?
+    download(found[0].clone(), out, depth + 1, workers, resume, rate, m, o)?
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
@@ -1006,6 +1690,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     let info = ""
     let jobs: u64 = 8
     let rate: u64 = 0
+    let audio = ""
+    let no_merge = false
+    let keep = false
+    let mfmt = "mp4"
     let hdrs: Vec<Header> = []
     let cookie_strs: Vec<str> = []
     let cookie_files: Vec<str> = []
@@ -1025,6 +1713,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                 return 2
             }
             rate = pr.unwrap_or(0)
+            i += 1
+        } else if a == "--audio" && i + 1 < args.len() {
+            audio = args[i + 1].clone()
+            i += 1
+        } else if a == "--no-merge" {
+            no_merge = true
+        } else if a == "--keep-parts" {
+            keep = true
+        } else if a == "--merge-format" && i + 1 < args.len() {
+            mfmt = lower(args[i + 1])
+            if mfmt != "mp4" && mfmt != "mkv" {
+                std.sys.Stdio.eprintln("bld-dl: bad --merge-format (want mp4 or mkv): ${args[i + 1]}")
+                return 2
+            }
             i += 1
         } else if a == "--list" {
             list = true
@@ -1054,7 +1756,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             cookie_files.push(args[i + 1].clone())
             i += 1
         } else if a == "--version" {
-            info = "bld-dl 0.2.0"
+            info = "bld-dl 0.3.0"
         } else if a == "-h" || a == "--help" {
             info = USAGE
         } else if a.starts_with("-") && a.len() > 1 {
@@ -1078,6 +1780,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
+    let la = lower(audio)
+    if !audio.is_empty() && !(la.starts_with("https://") || la.starts_with("http://")) {
+        std.sys.Stdio.eprintln("bld-dl: --audio wants an http:// or https:// URL\n${USAGE}")
+        return 2
+    }
+    let mo = MergeOpts { no_merge: no_merge, keep: keep, fmt: mfmt.clone() }
     let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000
     let cookies: Vec<Cookie> = []
     for cs in cookie_strs {
@@ -1105,7 +1813,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                 return if found.is_empty() { 3 } else { 0 }
             }
             // --no-page: never scan an HTML page for links (callers like `dl` hand pages to yt-dlp)
-            return download(url, out, if nopage { 1 } else { 0 }, jobs, resume, rate, opts)?
+            if !audio.is_empty() {
+                let chk2 = req_strict(audio, opts)?
+                return download_pair(url, audio, if out.is_empty() { merge_name(url, mfmt) } else { out.clone() }, jobs, resume, rate, mo, opts)?
+            }
+            return download(url, out, if nopage { 1 } else { 0 }, jobs, resume, rate, mo, opts)?
         }
     } catch {
         http.ClientError.Request { kind, .. } => {
@@ -1292,7 +2004,7 @@ test "user user-agent replaces the default, exactly one is sent" {
     let d = with_default_ua([])
     assert d.len() == 1
     assert d[0].value == DEFAULT_UA
-    assert DEFAULT_UA.ends_with("bld-dl/0.2.0")
+    assert DEFAULT_UA.ends_with("bld-dl/0.3.0")
     let u = with_default_ua(set_header(set_header([], "Accept", "*/*"), "User-Agent", "curl/8"))
     assert u.len() == 2
     assert u[0].name == "Accept"
@@ -1420,4 +2132,179 @@ test "private addresses are allowed only when the command-line host is loopback"
     assert !is_loopback(host_of("http://10.0.0.5/x"))
     assert !is_loopback(host_of("http://127.0.0.1.evil.com/x"))
     assert is_loopback(host_of("http://127.1.2.3/x"))
+}
+
+test "ISO 8601 durations to milliseconds" {
+    assert iso_ms("PT1H2M3.5S") == 3723500
+    assert iso_ms("PT20S") == 20000
+    assert iso_ms("PT12.0S") == 12000
+    assert iso_ms("PT0.04S") == 40
+    assert iso_ms("PT1M") == 60000
+    assert iso_ms("P1DT1H") == 90000000
+    assert iso_ms("") == 0
+    assert iso_ms("junk") == 0
+}
+
+test "template expansion: RepresentationID, Number with width, Time, Bandwidth, unknown kept" {
+    assert expand(r#"chunk-stream$RepresentationID$-$Number%05d$.m4s"#, "0", 7, 0, 500) == "chunk-stream0-00007.m4s"
+    assert expand(r#"$RepresentationID$/t$Time$_$Bandwidth$.m4s"#, "v1", 1, 90000, 1200) == "v1/t90000_1200.m4s"
+    assert expand(r#"s$Number$.m4s"#, "x", 123456, 0, 0) == "s123456.m4s"
+    assert expand(r#"s$Number%03d$.m4s"#, "x", 12345, 0, 0) == "s12345.m4s"
+    assert expand(r#"a$Foo$b"#, "x", 1, 1, 1) == r#"a$Foo$b"#
+    assert expand("plain.mp4", "x", 1, 1, 1) == "plain.mp4"
+}
+
+test "SegmentTimeline expansion with r repeats and implicit t" {
+    let x = r#"<MPD><Period><AdaptationSet><SegmentTemplate media="m$Number$.m4s" startNumber="5"><SegmentTimeline><S t="0" d="100" r="2"/><S d="50"/><S t="1000" d="10"></S></SegmentTimeline></SegmentTemplate></AdaptationSet></Period></MPD>"#
+    let nodes = xml_nodes(x)
+    let tl = near(nodes, nodes.len() - 1, "SegmentTimeline")
+    assert tl != 0
+    let tm = timeline_times(nodes, tl, 5)
+    assert tm.len() == 5
+    assert tm[0].t == 0
+    assert tm[0].n == 5
+    assert tm[2].t == 200
+    assert tm[3].t == 300
+    assert tm[3].n == 8
+    assert tm[4].t == 1000
+    assert tm[4].n == 9
+}
+
+const TEST_MPD: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!-- a comment with <Representation id="ghost"> inside -->
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT12S">
+  <BaseURL>http://cdn.example/root/</BaseURL>
+  <Period>
+    <BaseURL>p/</BaseURL>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <BaseURL>v/</BaseURL>
+      <Representation id="v1" bandwidth="1000000" width="640" height="360"><BaseURL>low.mp4</BaseURL></Representation>
+      <Representation id="v2" bandwidth="2000000" width="1280" height="720"><BaseURL>hi.mp4</BaseURL></Representation>
+      <Representation id="v3" bandwidth="900000" width="1280" height="720"><BaseURL>hi2.mp4</BaseURL></Representation>
+    </AdaptationSet>
+    <AdaptationSet>
+      <Representation id="a1" bandwidth="64000" mimeType="audio/mp4" codecs="mp4a.40.2"><BaseURL>&amp;a1.m4a</BaseURL></Representation>
+      <Representation id="a2" bandwidth="128000" mimeType="audio/mp4" codecs="mp4a.40.2"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#
+
+test "best video is highest height then bandwidth, best audio highest bandwidth, mimeType may sit on the Representation" {
+    let nodes = xml_nodes(TEST_MPD)
+    let reps = mpd_reps(nodes)
+    assert reps.len() == 5
+    let v = pick_best(reps, "video")
+    assert v.is_some()
+    assert reps[v.unwrap_or(99)].id == "v2"
+    let a = pick_best(reps, "audio")
+    assert a.is_some()
+    assert reps[a.unwrap_or(99)].id == "a2"
+    assert reps[a.unwrap_or(99)].bw == 128000
+    assert pick_best([], "video").is_none()
+}
+
+test "BaseURL chain: MPD URL, MPD BaseURL, Period, AdaptationSet, Representation" {
+    let nodes = xml_nodes(TEST_MPD)
+    let reps = mpd_reps(nodes)
+    assert base_chain(nodes, reps[1].node, "https://m.example/a/man.mpd") == "http://cdn.example/root/p/v/hi.mp4"
+    assert base_chain(nodes, reps[0].node, "https://m.example/a/man.mpd") == "http://cdn.example/root/p/v/low.mp4"
+    assert base_chain(nodes, reps[4].node, "https://m.example/a/man.mpd") == "http://cdn.example/root/p/"
+    let bare = xml_nodes(r#"<MPD><Period><AdaptationSet><Representation id="r"><BaseURL>../x/y.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>"#)
+    assert base_chain(bare, bare.len() - 2, "https://m.example/a/b/man.mpd") == "https://m.example/a/b/../x/y.mp4"
+    let none = xml_nodes(r#"<MPD><Period><AdaptationSet><Representation id="r"/></AdaptationSet></Period></MPD>"#)
+    assert base_chain(none, none.len() - 1, "https://m.example/a/man.mpd") == "https://m.example/a/man.mpd"
+}
+
+test "XML scanner: attributes with quotes and entities, prefixes, comments, self-closing, text" {
+    let nodes = xml_nodes(r#"<?xml version="1.0"?><!-- c --><m:MPD a='1' b="x&amp;y &lt;z&gt;"><m:BaseURL>  http://h/ &amp;k </m:BaseURL><E c="d>e" /></m:MPD>"#)
+    assert nodes.len() == 4
+    assert nodes[1].name == "MPD"
+    assert xattr(nodes[1].attrs, "a") == "1"
+    assert xattr(nodes[1].attrs, "b") == "x&y <z>"
+    assert xattr(nodes[1].attrs, "zzz") == ""
+    assert nodes[2].name == "BaseURL"
+    assert nodes[2].text == "http://h/ &k"
+    assert nodes[2].parent == 1
+    assert nodes[3].name == "E"
+    assert nodes[3].parent == 1
+    assert xattr(nodes[3].attrs, "c") == "d>e"
+}
+
+test "segment plans: timeline template, duration template, SegmentList, single file, errors" {
+    let tl = xml_nodes(r#"<MPD type="static"><Period><AdaptationSet><SegmentTemplate timescale="1000" initialization="init-$RepresentationID$.m4s" media="c-$RepresentationID$-$Number%03d$.m4s" startNumber="1"><SegmentTimeline><S t="0" d="2000" r="2"/></SegmentTimeline></SegmentTemplate><Representation id="7" bandwidth="5"/></AdaptationSet></Period></MPD>"#)
+    let r1 = mpd_reps(tl)
+    let p1 = rep_plan(tl, r1[0], "http://h/d/m.mpd", 6000)
+    assert p1.err == ""
+    assert !p1.single
+    assert p1.urls.len() == 4
+    assert p1.urls[0] == "http://h/d/init-7.m4s"
+    assert p1.urls[1] == "http://h/d/c-7-001.m4s"
+    assert p1.urls[3] == "http://h/d/c-7-003.m4s"
+    let du = xml_nodes(r#"<MPD type="static"><Period><AdaptationSet><Representation id="a" bandwidth="5"><SegmentTemplate timescale="90000" duration="180000" initialization="i.mp4" media="s$Number$.m4s" startNumber="0"/></Representation></AdaptationSet></Period></MPD>"#)
+    let r2 = mpd_reps(du)
+    let p2 = rep_plan(du, r2[0], "http://h/m.mpd", 7000)
+    assert p2.err == ""
+    assert p2.urls.len() == 5
+    assert p2.urls[1] == "http://h/s0.m4s"
+    assert p2.urls[4] == "http://h/s3.m4s"
+    let p2b = rep_plan(du, r2[0], "http://h/m.mpd", 0)
+    assert p2b.err != ""
+    let sl = xml_nodes(r#"<MPD type="static"><Period><AdaptationSet><Representation id="a" bandwidth="5"><BaseURL>seg/</BaseURL><SegmentList><Initialization sourceURL="init.mp4"/><SegmentURL media="s1.m4s"/><SegmentURL media="s2.m4s"/></SegmentList></Representation></AdaptationSet></Period></MPD>"#)
+    let r3 = mpd_reps(sl)
+    let p3 = rep_plan(sl, r3[0], "http://h/m.mpd", 0)
+    assert p3.urls.len() == 3
+    assert p3.urls[0] == "http://h/seg/init.mp4"
+    assert p3.urls[2] == "http://h/seg/s2.m4s"
+    let sb = xml_nodes(r#"<MPD type="static"><Period><AdaptationSet><Representation id="a" bandwidth="5"><BaseURL>one.mp4</BaseURL><SegmentBase indexRange="0-99"/></Representation></AdaptationSet></Period></MPD>"#)
+    let r4 = mpd_reps(sb)
+    let p4 = rep_plan(sb, r4[0], "http://h/x/m.mpd", 0)
+    assert p4.single
+    assert p4.urls.len() == 1
+    assert p4.urls[0] == "http://h/x/one.mp4"
+    let nothing = xml_nodes(r#"<MPD type="static"><Period><AdaptationSet><Representation id="a" bandwidth="5"/></AdaptationSet></Period></MPD>"#)
+    let r5 = mpd_reps(nothing)
+    assert rep_plan(nothing, r5[0], "http://h/m.mpd", 0).err != ""
+}
+
+test "ContentProtection on the chosen set or representation, or above it, is detected; another set's is not" {
+    let x = r#"<MPD type="static"><Period><AdaptationSet contentType="video"><ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/><Representation id="v" bandwidth="1" height="2"/></AdaptationSet><AdaptationSet contentType="audio"><Representation id="a" bandwidth="1"/></AdaptationSet></Period></MPD>"#
+    let nodes = xml_nodes(x)
+    let reps = mpd_reps(nodes)
+    assert reps.len() == 2
+    assert has_protection(nodes, reps[0].node)
+    assert !has_protection(nodes, reps[1].node)
+    let y = xml_nodes(r#"<MPD type="static"><Period><ContentProtection schemeIdUri="x"/><AdaptationSet contentType="audio"><Representation id="a" bandwidth="1"/></AdaptationSet></Period></MPD>"#)
+    assert has_protection(y, mpd_reps(y)[0].node)
+    let z = xml_nodes(r#"<MPD type="static"><Period><AdaptationSet contentType="audio"><Representation id="a" bandwidth="1"><ContentProtection schemeIdUri="x"/></Representation></AdaptationSet></Period></MPD>"#)
+    assert has_protection(z, mpd_reps(z)[0].node)
+}
+
+test "live (dynamic) manifests are recognised, static ones are not" {
+    assert mpd_is_dynamic(xml_nodes(r#"<MPD type="dynamic"><Period/></MPD>"#))
+    assert !mpd_is_dynamic(xml_nodes(r#"<MPD type="static"><Period/></MPD>"#))
+    assert !mpd_is_dynamic(xml_nodes(r#"<MPD><Period/></MPD>"#))
+}
+
+const TEST_MASTER: str = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"en\",LANGUAGE=\"en\",DEFAULT=NO,URI=\"a_en.m3u8\"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"main\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio/main.m3u8\"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"low\",NAME=\"l\",DEFAULT=YES,URI=\"l.m3u8\"\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"aud\",NAME=\"s\",DEFAULT=YES,URI=\"subs.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO=\"low\"\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS=\"avc1.4d401f,mp4a.40.2\",AUDIO=\"aud\"\nhigh.m3u8\n"
+
+test "HLS audio group: the best variant's group, DEFAULT=YES rendition with a URI, else the first" {
+    assert best_variant(TEST_MASTER, "https://a.com/v/master.m3u8") == "https://a.com/v/high.m3u8"
+    assert best_variant_group(TEST_MASTER) == "aud"
+    assert audio_rendition(TEST_MASTER, "https://a.com/v/master.m3u8", "aud") == "https://a.com/v/audio/main.m3u8"
+    assert audio_rendition(TEST_MASTER, "https://a.com/v/master.m3u8", "low") == "https://a.com/v/l.m3u8"
+    assert audio_rendition(TEST_MASTER, "https://a.com/v/master.m3u8", "nope") == ""
+    let nodefault = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"g\",NAME=\"x\",DEFAULT=NO,URI=\"first.m3u8\"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"g\",NAME=\"y\",URI=\"second.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"g\"\nv.m3u8\n"
+    assert audio_rendition(nodefault, "https://a.com/m.m3u8", best_variant_group(nodefault)) == "https://a.com/first.m3u8"
+    let muxed = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n"
+    assert best_variant_group(muxed) == ""
+    assert audio_rendition(muxed, "https://a.com/m.m3u8", "") == ""
+    let nouri = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"g\",NAME=\"x\",DEFAULT=YES\n#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"g\"\nv.m3u8\n"
+    assert audio_rendition(nouri, "https://a.com/m.m3u8", "g") == ""
+}
+
+test "merged output names" {
+    assert merge_name("https://a.com/d/man.mpd?x=1", "mp4") == "man.mp4"
+    assert merge_name("https://a.com/d/clip.v1.mp4", "mkv") == "clip.v1.mkv"
+    assert merge_name("https://a.com/d/", "mp4") == "video.mp4"
+    assert merge_name("https://a.com/d/noext", "mp4") == "noext.mp4"
 }
