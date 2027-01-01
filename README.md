@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.svg" alt="bld-dl" width="360"></p>
+
 # bld-dl
 
 A fast, small downloader written in [Blood](https://github.com/anomalyco/blood). It is a **companion to yt-dlp, not a replacement**: it does the cases it supports (direct files, open HLS streams) faster and with less memory, and tells you to use yt-dlp for everything else.

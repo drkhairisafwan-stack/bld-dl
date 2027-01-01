@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 136" width="440" height="136" role="img" aria-label="bld-dl">
+<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e5383b"/><stop offset="1" stop-color="#9d0208"/></linearGradient></defs><style>.w{font:700 64px ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;fill:#9d0208}.d{fill:#e5383b}@media (prefers-color-scheme:dark){.w{fill:#f1f1f1}}</style>
+<path d="M64 8 C64 8 22 58 22 86 A42 42 0 0 0 106 86 C106 58 64 8 64 8 Z" fill="url(#g)"/>
+<path d="M40 70 C40 56 50 42 56 34" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="6" stroke-linecap="round"/>
+<path d="M64 56 V100 M47 84 L64 101 L81 84" fill="none" stroke="#fff" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="132" y="92" class="w">bld<tspan class="d">-</tspan>dl</text>
+</svg>
