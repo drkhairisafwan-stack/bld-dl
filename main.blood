@@ -1,11 +1,11 @@
 /// bld-dl: small video downloader in Blood. Direct media files, HLS (m3u8) playlists, and pages that embed a media URL.
-/// Not a yt-dlp replacement: no site extractors, no DRM, no encrypted HLS, no signature solving. `dl` falls back to yt-dlp.
-/// usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H "Name: value"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE]
+/// Not a yt-dlp replacement: no site extractors, no DRM (HLS AES-128 only, decrypted by openssl), no signature solving. `dl` falls back to yt-dlp.
+/// usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H "Name: value"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE] [--limit-rate RATE]
 namespace blood_dl
 
 const MAX_BYTES: u64 = 1_073_741_824
 const CHUNK: u64 = 10_485_760
-const USAGE: str = "usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H \"Name: value\"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE] [--version]   (http:// or https://)"
+const USAGE: str = "usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H \"Name: value\"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE] [--limit-rate RATE] [--version]   (http:// or https://)"
 const MAX_TOTAL: u64 = 8_589_934_592
 
 fn origin(base: str) -> str {
@@ -166,7 +166,7 @@ fn default_name(url: str, hls: bool) -> str {
     if name.is_empty() || !name.contains(".") { "video.mp4" } else { name }
 }
 
-const DEFAULT_UA: str = "Mozilla/5.0 (X11; Linux x86_64) bld-dl/0.1.0"
+const DEFAULT_UA: str = "Mozilla/5.0 (X11; Linux x86_64) bld-dl/0.2.0"
 
 /// One request header.
 pub struct Header { name: str, value: str }
@@ -380,6 +380,20 @@ fn req(url: str, o: Opts) -> http.ClientRequest {
     }
 }
 
+/// The private-address guard stays on for everything except a command-line URL that itself names this machine (local testing).
+pub fn is_loopback(host: str) -> bool {
+    if host == "localhost" || host == "[::1]" { return true }
+    if !host.starts_with("127.") { return false }
+    let ok = true
+    let i: u64 = 0
+    while i < host.len() {
+        let b = host.byte(i)
+        if !((b >= 48 && b <= 57) || b == 46) { ok = false }
+        i += 1
+    }
+    ok
+}
+
 fn read_text_or_none(path: str) -> Option<str> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
 }
@@ -536,7 +550,292 @@ fn first_fetch(url: str, o: Opts) -> http.ClientResponse needs { http.Client } f
     if r.status == 206 && !(is_media_type(url, ctype) && !is_hls(url, ctype)) { fetch(url, o)? } else { r }
 }
 
-fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
+/// Value of attribute `name` in an HLS tag line ("" when absent); a quoted value loses its quotes.
+pub fn attr(line: str, name: str) -> str {
+    let at = line.find(":${name}=") ?? line.len()
+    if at >= line.len() {
+        at = line.find(",${name}=") ?? line.len()
+    }
+    if at >= line.len() { return "" }
+    let s = at + name.len() + 2
+    if s < line.len() && line.byte(s) == 34 {
+        let e = line.find_from("\"", s + 1) ?? line.len()
+        return line[s + 1..e].clone()
+    }
+    let e = line.find_from(",", s) ?? line.len()
+    line[s..e].trim().clone()
+}
+
+/// Lower-case hex of `n` without leading zeros ("0" for 0).
+pub fn hex_u64(n: u64) -> str {
+    if n == 0 { return "0" }
+    let digits = "0123456789abcdef"
+    let out = ""
+    let v = n
+    while v > 0 {
+        let d = v % 16
+        out = "${digits[d..d + 1].clone()}${out}"
+        v = v / 16
+    }
+    out
+}
+
+/// IV attribute as 32 lower-case hex digits (`0x` dropped, left-padded with zeros); "" when there is none.
+fn norm_iv(raw: str) -> str {
+    if raw.trim().is_empty() { return "" }
+    let t = lower(raw.trim())
+    let h = if t.starts_with("0x") { t[2..t.len()].clone() } else { t.clone() }
+    let out = h.clone()
+    while out.len() < 32 {
+        out = "0${out}"
+    }
+    out
+}
+
+/// The IV for a segment: the tag's IV, else its media sequence number as a 16-byte big-endian integer (RFC 8216 5.2).
+pub fn iv_hex(iv_attr: str, seq: u64) -> str {
+    if !iv_attr.is_empty() { return norm_iv(iv_attr) }
+    let h = hex_u64(seq)
+    while h.len() < 32 {
+        h = "0${h}"
+    }
+    h
+}
+
+fn valid_iv(iv: str) -> bool {
+    let ok = iv.len() == 32
+    let i: u64 = 0
+    while i < iv.len() {
+        let b = iv.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { ok = false }
+        i += 1
+    }
+    ok
+}
+
+/// One `#EXT-X-KEY` line. `iv` is normalised (32 hex digits) or "" when absent.
+pub struct KeyTag { method: str, uri: str, iv: str, format: str }
+
+pub fn parse_key(line: str) -> KeyTag {
+    KeyTag { method: attr(line, "METHOD"), uri: attr(line, "URI"), iv: norm_iv(attr(line, "IV")), format: attr(line, "KEYFORMAT") }
+}
+
+/// One media resource. `key` is the absolute key URI ("" = clear) and `iv` the 32-hex-digit IV that goes with it.
+pub struct Seg { url: str, key: str, iv: str }
+
+/// Segments in order; `drm` is set when a key tag is not plain AES-128 (SAMPLE-AES, other KEYFORMAT, no URI).
+pub struct Plan { segs: Vec<Seg>, drm: bool }
+
+/// Media playlist to segments. A key tag applies to every later segment until the next key tag; `METHOD=NONE` turns it off.
+/// Without an IV, a segment's IV is its media sequence number (`#EXT-X-MEDIA-SEQUENCE`, default 0, +1 per segment).
+pub fn hls_plan(text: str, base: str) -> Plan {
+    let segs: Vec<Seg> = []
+    let drm = false
+    let seq: u64 = 0
+    let key = ""
+    let iv_attr = ""
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
+            seq = digits_after(line, ":")
+        } else if line.starts_with("#EXT-X-KEY:") {
+            let k = parse_key(line)
+            if k.method == "NONE" {
+                key = ""
+                iv_attr = ""
+            } else if k.method == "AES-128" && (k.format.is_empty() || k.format == "identity") && !k.uri.is_empty() {
+                key = resolve(base, k.uri)
+                iv_attr = k.iv.clone()
+            } else {
+                drm = true
+            }
+        } else if line.starts_with("#EXT-X-MAP:") {
+            let a = line.find("URI=\"") ?? line.len()
+            if a < line.len() {
+                let s = a + 5
+                let e = line.find_from("\"", s) ?? line.len()
+                segs.push(Seg { url: resolve(base, line[s..e].clone()), key: key.clone(), iv: if key.is_empty() { "" } else { iv_hex(iv_attr, seq) } })
+            }
+        } else if !line.is_empty() && !line.starts_with("#") {
+            segs.push(Seg { url: resolve(base, line), key: key.clone(), iv: if key.is_empty() { "" } else { iv_hex(iv_attr, seq) } })
+            seq += 1
+        }
+    }
+    Plan { segs: segs, drm: drm }
+}
+
+/// `--limit-rate` value: bytes per second, optional K (1024) or M (1048576) suffix in either case. None for anything else, and for 0.
+pub fn parse_rate(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let last = t.byte(t.len() - 1)
+    let mult: u64 = 1
+    let digits = t.clone()
+    if last == 75 || last == 107 {
+        mult = 1024
+        digits = t[0..t.len() - 1].clone()
+    } else if last == 77 || last == 109 {
+        mult = 1_048_576
+        digits = t[0..t.len() - 1].clone()
+    }
+    if digits.is_empty() { return .None }
+    let i: u64 = 0
+    while i < digits.len() {
+        if digits.byte(i) < 48 || digits.byte(i) > 57 { return .None }
+        i += 1
+    }
+    let n = digits.parse_u64() ?? 0
+    if n == 0 || n > 1_099_511_627_776 { return .None }
+    .Some(n * mult)
+}
+
+/// Milliseconds to sleep so that `bytes` moved in `elapsed_ns` stay within `rate` bytes/s (0 = unlimited).
+pub fn throttle_ms(bytes: u64, rate: u64, elapsed_ns: u64) -> u64 {
+    if rate == 0 { return 0 }
+    let want = bytes * 1000 / rate
+    let have = elapsed_ns / 1_000_000
+    if want > have { want - have } else { 0 }
+}
+
+fn throttle(bytes: u64, rate: u64, began: u64) needs { std.sys.Clock } {
+    let ms = throttle_ms(bytes, rate, std.sys.Clock.now() - began)
+    if ms > 0 { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+}
+
+/// What to do with an existing `.part` after asking for `bytes=<have>-`: 1 = append the reply, 2 = already complete (416, sizes match), 0 = start over.
+pub fn resume_decision(status: u16, cr: str, have: u64, total: u64) -> u8 {
+    let t = range_total(cr)
+    if status == 206 {
+        if cr.starts_with("bytes ") && digits_after(cr, "bytes ") == have && t == total && have < total { 1 } else { 0 }
+    } else if status == 416 {
+        if have == total && (t == 0 || t == total) { 2 } else { 0 }
+    } else {
+        0
+    }
+}
+
+fn fetch_from(url: str, a: u64, o: Opts) -> http.ClientResponse needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    http.Client.execute(req(url, o).with_max_response_bytes(CHUNK + 1024).with_timeout(http.ClientTimeout { total_ms: 600_000, idle_ms: 60_000 }).with_header("range", "bytes=${a}-")?)?
+}
+
+/// Ask for the rest of a file after `have` bytes: (resume_decision, body of the reply when it is to be appended). Any failure means start over.
+fn probe_rest(url: str, have: u64, total: u64, o: Opts) -> (u8, Vec<u8>) needs { http.Client } {
+    try {
+        let rr = fetch_from(url, have, o)?
+        let act = resume_decision(rr.status, rr.header("content-range") ?? "", have, total)
+        (act, if act == 1 { rr.bytes().to_vec() } else { [] })
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => (0, []),
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => (0, []),
+    }
+}
+
+/// Write a single-response file (`body` is all of it; `total` is the size from Content-Range, 0 when the server ignored Range).
+/// With resume on, a server that speaks Range and a `NAME.part` left by an earlier try, ask for the rest (`Range: bytes=<partsize>-`)
+/// and append it; 200, a mismatching Content-Range or a wrong final size start over from `body`. Returns the extra bytes fetched.
+fn small_file(url: str, name: str, body: [u8], total: u64, resume: bool, o: Opts) -> u64 needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let part = "${name}.part"
+    if resume && total > 0 && std.sys.Fs.exists(part)? {
+        let fd = std.sys.Fs.open(part, std.sys.OpenHow.ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let have = std.sys.Fs.size(fd)?
+        if have > 0 && have <= total {
+            let (act, tail) = probe_rest(url, have, total, o)
+            if act == 2 {
+                std.sys.Fs.rename(part, name)?
+                std.sys.Stdio.eprintln("bld-dl: ${name} already complete (${have} bytes)")
+                return 0
+            }
+            if act == 1 && have + tail.len() == total {
+                std.sys.Fs.write_at(fd, have, tail)?
+                std.sys.Fs.rename(part, name)?
+                std.sys.Stdio.eprintln("bld-dl: resumed ${name} at byte ${have}")
+                return tail.len()
+            }
+        }
+        std.sys.Fs.truncate(fd, 0)?
+        std.sys.Fs.write_at(fd, 0, body)?
+        std.sys.Fs.rename(part, name)?
+        return 0
+    }
+    std.sys.Fs.write_atomic(name, body)?
+    0
+}
+
+fn rm_quiet(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// True when `openssl` can be started.
+fn have_openssl() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("openssl")
+    cmd.args.push("version")
+    let r = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
+    let zero = std.sys.Exit.Code { code: 0 }
+    r.status == zero
+}
+
+/// AES-128-CBC decrypt (PKCS#7 padding) by `openssl enc -d`, through two temp files named after `tmp`; empty on any failure. The crypto is openssl's, not ours.
+fn decrypt(data: Vec<u8>, keyhex: str, ivhex: str, tmp: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } {
+    let inp = "${tmp}.in"
+    let outp = "${tmp}.out"
+    let res: Vec<u8> = try {
+        std.sys.Fs.write(inp, data)?
+        let cmd = std.sys.command("openssl")
+        cmd.args.push("enc")
+        cmd.args.push("-d")
+        cmd.args.push("-aes-128-cbc")
+        cmd.args.push("-K")
+        cmd.args.push(keyhex.clone())
+        cmd.args.push("-iv")
+        cmd.args.push(ivhex.clone())
+        cmd.args.push("-in")
+        cmd.args.push(inp.clone())
+        cmd.args.push("-out")
+        cmd.args.push(outp.clone())
+        let r = std.sys.Process.run_status(cmd)?
+        let zero = std.sys.Exit.Code { code: 0 }
+        let good = r.status == zero
+        if good { std.sys.Fs.read(outp)? } else { [] }
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    rm_quiet(inp)
+    rm_quiet(outp)
+    res
+}
+
+/// One segment, fetched and (when `keyhex` is not empty) decrypted.
+fn fetch_seg_dec(url: str, iv: str, keyhex: str, tmp: str, o: Opts) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { http.ClientError } {
+    let raw = fetch_seg(url, o)?
+    if keyhex.is_empty() || raw.is_empty() { raw } else { decrypt(raw, keyhex, iv, tmp) }
+}
+
+/// Key of every segment as hex (parallel to `segs`, "" for clear ones); each distinct URI is fetched once. Second value is an error text, "" when fine.
+fn load_keys(segs: Vec<Seg>, o: Opts) -> (Vec<str>, str) needs { http.Client, std.sys.Clock } fails { http.ClientError } {
+    let cache: Map<str, str> = Map.new()
+    let out: Vec<str> = []
+    for s in segs {
+        if s.key.is_empty() {
+            out.push("")
+        } else {
+            let cached = cache.lookup(s.key) ?? ""
+            if cached.is_empty() {
+                let b = fetch_seg(s.key.clone(), o)?
+                if b.len() != 16 { return (out, "key ${s.key} is ${b.len()} bytes, want exactly 16") }
+                let hx = std.enc.hex_str(b)
+                cache.insert(s.key.clone(), hx.clone())
+                out.push(hx)
+            } else {
+                out.push(cached)
+            }
+        }
+    }
+    (out, "")
+}
+
+fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, rate: u64, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
+    let t0 = std.sys.Clock.now()
     let r = first_fetch(url, o)?
     let tries: u64 = 1
     while (r.status == 429 || r.status == 503) && tries < 3 {
@@ -552,18 +851,38 @@ fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, o: Opts)
     let ctype = r.header("content-type") ?? ""
     if is_hls(url, ctype) {
         let text = r.text()?
-        if text.contains("#EXT-X-KEY") && !text.contains("METHOD=NONE") {
-            std.sys.Stdio.eprintln("bld-dl: encrypted HLS, not supported (use yt-dlp)")
-            return 4
-        }
         let variant = best_variant(text, url)
         if !variant.is_empty() {
-            return download(variant, out, depth, workers, resume, o)?
+            return download(variant, out, depth, workers, resume, rate, o)?
         }
-        let segs = segments(text, url)
+        let plan = hls_plan(text, url)
+        if plan.drm {
+            std.sys.Stdio.eprintln("bld-dl: DRM/SAMPLE-AES HLS is not supported")
+            return 4
+        }
+        let segs = plan.segs
         if segs.is_empty() {
             std.sys.Stdio.eprintln("bld-dl: playlist has no segments")
             return 3
+        }
+        let encrypted = false
+        let bad_iv = false
+        for s in segs {
+            if !s.key.is_empty() { encrypted = true }
+            if !s.iv.is_empty() && !valid_iv(s.iv) { bad_iv = true }
+        }
+        if bad_iv {
+            std.sys.Stdio.eprintln("bld-dl: playlist has an invalid IV (want 16 bytes of hex)")
+            return 4
+        }
+        if encrypted && !have_openssl() {
+            std.sys.Stdio.eprintln("bld-dl: encrypted HLS needs openssl")
+            return 4
+        }
+        let (khex, kerr) = load_keys(segs, o)?
+        if !kerr.is_empty() {
+            std.sys.Stdio.eprintln("bld-dl: ${kerr}")
+            return 4
         }
         let name = if out.is_empty() { default_name(url, true) } else { out.clone() }
         let part = "${name}.part"
@@ -588,10 +907,10 @@ fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, o: Opts)
         while at < segs.len() {
             let n = std.num.min(workers, segs.len() - at)
             let base = at
-            let got = std.tasks.all_n(n, n, |k| { try fetch_seg(segs[base + k].clone(), o) })?
+            let got = std.tasks.all_n(n, n, |k| { try fetch_seg_dec(segs[base + k].url.clone(), segs[base + k].iv.clone(), khex[base + k].clone(), "${part}.t${k}", o) })?
             for g in got {
                 if g.is_empty() {
-                    std.sys.Stdio.eprintln("bld-dl: segment failed (HTTP error or empty), aborting; ${at}/${segs.len()} segments kept in ${part}, run the same command again to resume")
+                    std.sys.Stdio.eprintln("bld-dl: segment failed (HTTP error, empty or decrypt error), aborting; ${at}/${segs.len()} segments kept in ${part}, run the same command again to resume")
                     return 1
                 }
                 std.sys.Fs.write_at(fd, total, g)?
@@ -603,6 +922,7 @@ fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, o: Opts)
                 std.sys.Stdio.eprintln("bld-dl: over 8 GiB, stopping (use yt-dlp)")
                 return 5
             }
+            throttle(total - from, rate, began)
             std.sys.Stdio.eprintln("bld-dl: segment ${at}/${segs.len()}, ${speed_str(total - from, std.sys.Clock.now() - began)} MB/s")
         }
         std.sys.Fs.rename(part, name)?
@@ -614,7 +934,8 @@ fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, o: Opts)
         let name = if out.is_empty() { default_name(url, false) } else { out.clone() }
         let total = range_total(r.header("content-range") ?? "")
         if r.status != 206 || total <= CHUNK {
-            std.sys.Fs.write_atomic(name, r.bytes())?
+            let extra = small_file(url, name, r.bytes(), if r.status == 206 { total } else { 0 }, resume, o)?
+            throttle(r.bytes().len() + extra, rate, t0)
             std.sys.Stdio.eprintln("bld-dl: wrote ${name} (${r.bytes().len()} bytes)")
             return 0
         }
@@ -653,6 +974,8 @@ fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, o: Opts)
             }
             off = std.num.min(off + n * CHUNK, total)
             save_state(state, total, off)?
+            // this run moved everything after `from` plus the first chunk it already fetched
+            throttle(off - from + CHUNK, rate, t0)
             std.sys.Stdio.eprintln("bld-dl: ${off / 1048576} / ${total / 1048576} MiB, ${speed_str(off - from, std.sys.Clock.now() - began)} MB/s")
         }
         std.sys.Fs.rename(part, name)?
@@ -670,10 +993,10 @@ fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, o: Opts)
         return 3
     }
     std.sys.Stdio.eprintln("bld-dl: found ${found.len()} media URL(s); using ${found[0]}")
-    download(found[0].clone(), out, depth + 1, workers, resume, o)?
+    download(found[0].clone(), out, depth + 1, workers, resume, rate, o)?
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let args = std.os.args()
     let url = ""
     let out = ""
@@ -682,6 +1005,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
     let resume = true
     let info = ""
     let jobs: u64 = 8
+    let rate: u64 = 0
     let hdrs: Vec<Header> = []
     let cookie_strs: Vec<str> = []
     let cookie_files: Vec<str> = []
@@ -693,6 +1017,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
             i += 1
         } else if a == "-j" && i + 1 < args.len() {
             jobs = std.num.min(64, std.num.max(1, args[i + 1].parse_u64() ?? 8))
+            i += 1
+        } else if a == "--limit-rate" && i + 1 < args.len() {
+            let pr = parse_rate(args[i + 1])
+            if pr.is_none() {
+                std.sys.Stdio.eprintln("bld-dl: bad rate (want bytes/s with optional K or M, e.g. 500K, 2M): ${args[i + 1]}")
+                return 2
+            }
+            rate = pr.unwrap_or(0)
             i += 1
         } else if a == "--list" {
             list = true
@@ -722,7 +1054,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
             cookie_files.push(args[i + 1].clone())
             i += 1
         } else if a == "--version" {
-            info = "bld-dl 0.1.0"
+            info = "bld-dl 0.2.0"
         } else if a == "-h" || a == "--help" {
             info = USAGE
         } else if a.starts_with("-") && a.len() > 1 {
@@ -763,7 +1095,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
     try {
         // Client.Live refuses cleartext (RequestError.Insecure); ClientFetch allows it only for an http:// command-line URL.
         // https->http redirects stay refused (RedirectConfig.allow_https_downgrade = false).
-        provide { std.tasks.PoolTasks, http.DnsLookup, Ipv4First, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: lu.starts_with("http://") }), http.Client.Redirects(http.RedirectConfig {}) } {
+        provide { std.tasks.PoolTasks, http.DnsLookup, Ipv4First, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: lu.starts_with("http://"), allow_private_ips: is_loopback(host_of(url)) }), http.Client.Redirects(http.RedirectConfig {}) } {
             let chk = req_strict(url, opts)?
             if list {
                 let found = find_media(fetch(url, opts)?.text()?)
@@ -773,7 +1105,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
                 return if found.is_empty() { 3 } else { 0 }
             }
             // --no-page: never scan an HTML page for links (callers like `dl` hand pages to yt-dlp)
-            return download(url, out, if nopage { 1 } else { 0 }, jobs, resume, opts)?
+            return download(url, out, if nopage { 1 } else { 0 }, jobs, resume, rate, opts)?
         }
     } catch {
         http.ClientError.Request { kind, .. } => {
@@ -960,7 +1292,7 @@ test "user user-agent replaces the default, exactly one is sent" {
     let d = with_default_ua([])
     assert d.len() == 1
     assert d[0].value == DEFAULT_UA
-    assert DEFAULT_UA.ends_with("bld-dl/0.1.0")
+    assert DEFAULT_UA.ends_with("bld-dl/0.2.0")
     let u = with_default_ua(set_header(set_header([], "Accept", "*/*"), "User-Agent", "curl/8"))
     assert u.len() == 2
     assert u[0].name == "Accept"
@@ -987,4 +1319,105 @@ test "host_of strips scheme, userinfo, port, path and lowercases" {
     assert host_of("https://User:pw@Www.Example.com:8443/a?b=c#d") == "www.example.com"
     assert host_of("http://a.com?x=1") == "a.com"
     assert host_of("https://[::1]:80/x") == "[::1]"
+}
+
+test "EXT-X-KEY parsing: method, uri, IV hex, absent IV, keyformat" {
+    let k = parse_key("#EXT-X-KEY:METHOD=AES-128,URI=\"https://k.example/a.key?x=1,2\",IV=0x000102030405060708090A0B0C0D0E0F")
+    assert k.method == "AES-128"
+    assert k.uri == "https://k.example/a.key?x=1,2"
+    assert k.iv == "000102030405060708090a0b0c0d0e0f"
+    assert k.format == ""
+    let n = parse_key("#EXT-X-KEY:METHOD=AES-128,URI=\"k.bin\"")
+    assert n.method == "AES-128"
+    assert n.uri == "k.bin"
+    assert n.iv == ""
+    let off = parse_key("#EXT-X-KEY:METHOD=NONE")
+    assert off.method == "NONE"
+    assert off.uri == ""
+    let f = parse_key("#EXT-X-KEY:METHOD=AES-128,URI=\"k\",KEYFORMAT=\"com.apple.streamingkeydelivery\",KEYFORMATVERSIONS=\"1\"")
+    assert f.format == "com.apple.streamingkeydelivery"
+    let short = parse_key("#EXT-X-KEY:METHOD=AES-128,URI=\"k\",IV=0X5")
+    assert short.iv == "00000000000000000000000000000005"
+}
+
+test "IV is the attribute, or the media sequence number as 16 big-endian bytes" {
+    assert iv_hex("", 5) == "00000000000000000000000000000005"
+    assert iv_hex("", 0) == "00000000000000000000000000000000"
+    assert iv_hex("", 255) == "000000000000000000000000000000ff"
+    assert iv_hex("", 4096) == "00000000000000000000000000001000"
+    assert iv_hex("00000000000000000000000000000009", 5) == "00000000000000000000000000000009"
+    assert hex_u64(0) == "0"
+    assert hex_u64(48879) == "beef"
+}
+
+test "playlist plan: keys apply until the next key, sequence IVs start at MEDIA-SEQUENCE" {
+    let p = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-KEY:METHOD=AES-128,URI=\"a.key\",IV=0x000102030405060708090a0b0c0d0e0f\n#EXTINF:2,\ns0.ts\n#EXTINF:2,\ns1.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"/b.key\"\n#EXTINF:2,\ns2.ts\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:2,\ns3.ts\n#EXT-X-ENDLIST\n"
+    let plan = hls_plan(p, "https://h.com/v/p.m3u8")
+    assert !plan.drm
+    assert plan.segs.len() == 4
+    assert plan.segs[0].url == "https://h.com/v/s0.ts"
+    assert plan.segs[0].key == "https://h.com/v/a.key"
+    assert plan.segs[0].iv == "000102030405060708090a0b0c0d0e0f"
+    assert plan.segs[1].key == "https://h.com/v/a.key"
+    assert plan.segs[1].iv == "000102030405060708090a0b0c0d0e0f"
+    assert plan.segs[2].key == "https://h.com/b.key"
+    assert plan.segs[2].iv == "00000000000000000000000000000009"
+    assert plan.segs[3].key == ""
+    assert plan.segs[3].iv == ""
+    let d = hls_plan("#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\"\ns.ts\n", "https://h.com/p.m3u8")
+    assert d.drm
+    let d2 = hls_plan("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\",KEYFORMAT=\"other\"\ns.ts\n", "https://h.com/p.m3u8")
+    assert d2.drm
+    let ok = hls_plan("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\",KEYFORMAT=\"identity\"\ns.ts\n", "https://h.com/p.m3u8")
+    assert !ok.drm
+    assert ok.segs[0].iv == "00000000000000000000000000000000"
+    let plain = hls_plan("#EXTM3U\n#EXTINF:4,\nx.ts\n", "https://h.com/p.m3u8")
+    assert plain.segs.len() == 1
+    assert plain.segs[0].key == ""
+}
+
+test "rate parsing: bytes per second, K and M are binary, junk is rejected" {
+    assert parse_rate("500K").unwrap_or(0) == 512000
+    assert parse_rate("500k").unwrap_or(0) == 512000
+    assert parse_rate("2M").unwrap_or(0) == 2097152
+    assert parse_rate("1m").unwrap_or(0) == 1048576
+    assert parse_rate("1000").unwrap_or(0) == 1000
+    assert parse_rate("bad").is_none()
+    assert parse_rate("").is_none()
+    assert parse_rate("K").is_none()
+    assert parse_rate("0").is_none()
+    assert parse_rate("0K").is_none()
+    assert parse_rate("5G").is_none()
+    assert parse_rate("1.5M").is_none()
+    assert parse_rate("-3").is_none()
+    assert parse_rate("10 M").is_none()
+}
+
+test "throttle sleeps only when ahead of the rate" {
+    assert throttle_ms(1_048_576, 1_048_576, 0) == 1000
+    assert throttle_ms(3_145_728, 1_048_576, 500_000_000) == 2500
+    assert throttle_ms(1_048_576, 1_048_576, 2_000_000_000) == 0
+    assert throttle_ms(999_999_999, 0, 0) == 0
+}
+
+test "range resume decision: append on matching 206, complete on 416 with equal size, else start over" {
+    assert resume_decision(206, "bytes 400000-999999/1000000", 400000, 1000000) == 1
+    assert resume_decision(206, "bytes 0-999999/1000000", 400000, 1000000) == 0
+    assert resume_decision(206, "bytes 400000-999999/999999", 400000, 1000000) == 0
+    assert resume_decision(206, "", 400000, 1000000) == 0
+    assert resume_decision(200, "", 400000, 1000000) == 0
+    assert resume_decision(416, "bytes */1000000", 1000000, 1000000) == 2
+    assert resume_decision(416, "bytes */1000000", 400000, 1000000) == 0
+    assert resume_decision(416, "bytes */999", 1000000, 1000000) == 0
+    assert resume_decision(500, "", 400000, 1000000) == 0
+}
+
+test "private addresses are allowed only when the command-line host is loopback" {
+    assert is_loopback(host_of("http://127.0.0.1:8080/x"))
+    assert is_loopback(host_of("http://localhost/x"))
+    assert is_loopback(host_of("http://[::1]:9/x"))
+    assert !is_loopback(host_of("https://example.com/x"))
+    assert !is_loopback(host_of("http://10.0.0.5/x"))
+    assert !is_loopback(host_of("http://127.0.0.1.evil.com/x"))
+    assert is_loopback(host_of("http://127.1.2.3/x"))
 }
