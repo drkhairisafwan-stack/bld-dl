@@ -44,6 +44,11 @@ DLD=$(cd "$(dirname "$BDL")" && pwd); DL=$DLD/dl
 printf '# c\n\nhttps://download.blender.org/peach/trailer/trailer_400p.ogg\nhttps://download.blender.org/nonexist-zzz.mp4\n' > "$T/l.txt"
 ( cd "$T" && PATH="$DLD:$PATH" "$DL" -f l.txt >/dev/null 2>&1 ); [ $? = 1 ] && [ -s "$T/trailer_400p [trailer_400p].ogg" -o -s "$T/trailer_400p.ogg" ]; ok "dl -f: good link kept, bad link makes rc 1" $?
 "$DL" -f "$T/none.txt" 2>/dev/null; [ $? = 2 ]; ok "dl -f missing file (rc 2)" $?
+# dl watchdog: a fast bld-dl must not be held to a 1 s poll, and a hung one must still be stopped by DL_STALL
+mkdir -p "$T/fk"; printf '#!/bin/sh\nfor a; do [ "$p" = -o ] && o=$a; p=$a; done\ncase "$1" in *hang*) exec sleep 30 ;; *) echo x > "$o" ;; esac\n' > "$T/fk/bld-dl"; chmod +x "$T/fk/bld-dl"
+s=$(date +%s%N); ( cd "$T" && PATH="$T/fk:$PATH" "$DL" https://example.invalid/fast.mp4 -o f.mp4 >/dev/null 2>&1 ); e=$(( ($(date +%s%N) - s) / 1000000 ))
+[ -s "$T/f.mp4" ] && [ "$e" -lt 800 ]; ok "dl returns as soon as bld-dl ends (${e} ms < 800)" $?
+( cd "$T" && DL_STALL=2 DL_HYBRID=0 PATH="$T/fk:$PATH" timeout 20 "$DL" https://example.invalid/hang.mp4 -o h.mp4 2>&1 ) | grep -q "stalled for 2s"; ok "dl stops a hung bld-dl after DL_STALL" $?
 "$DL" search:x -n abc 2>/dev/null; [ $? = 2 ]; ok "dl search -n not a number (rc 2)" $?
 DL_DRY=1 "$DL" search:"me at the zoo" -n 1 2>/dev/null | grep -q '^https://www.youtube.com/watch'; ok "dl search finds a link" $?
 echo "passed=$pass failed=$fail"; [ $fail = 0 ]

@@ -39,8 +39,10 @@ run_bdl_once(){
   local src=$1 f=$2 d b last=-1 idle=0 now
   d=$(dirname -- "$f"); b=$(basename -- "$f")
   bld-dl "$src" -o "$f" --no-page >/dev/null 2>&1 & local pid=$!
+  local tick=0
   while kill -0 "$pid" 2>/dev/null; do
-    sleep 1
+    # poll exit every 0.1 s (a whole-second sleep made every small download take >= 1 s); check growth once a second
+    sleep 0.1; tick=$((tick + 1)); [ $((tick % 10)) = 0 ] || continue
     # disk blocks actually written (FILE.part is filled out of order, so its apparent size can jump ahead)
     now=$(stat -c %b -- "$f" "$f.part" "$d"/."$b".blood-tmp-* 2>/dev/null | awk '{s+=$1} END{print s+0}')
     if [ "$now" -gt "$last" ]; then last=$now; idle=0; else idle=$((idle + 1)); fi

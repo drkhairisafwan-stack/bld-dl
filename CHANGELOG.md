@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.9 - 2027-01-01
+- `dl`: the stall watchdog checked bld-dl once a second, so every download took at least 1 s even when bld-dl finished in 0.3 s. It now checks for exit every 0.1 s (stall still measured per second, `DL_STALL` unchanged). Instagram reel (2 MB, video + audio), 5 alternating runs: old `dl` 5.45-5.90 s, new 3.51-3.97 s (with the yt-dlp onedir build, below), plain yt-dlp 5.01-5.87 s. Decoded output identical (ffmpeg md5).
+- Host note: yt-dlp startup was 2.1 s of every extraction (the onefile binary unpacks itself each run). The onedir build of the same release starts in 1.0 s; `~/.local/bin/yt-dlp` now points to it (`~/.hermes/tools/yt-dlp-fast/update.sh` updates it; `yt-dlp -U` does not work on onedir).
+- Tests: smoke test 30 checks (new: dl returns as soon as bld-dl ends, under 800 ms; a hung bld-dl is still stopped by `DL_STALL`). The first check fails on 0.0.8 (1019 ms).
+
 ## 0.0.8 - 2026-12-31
 - New: HLS downloads resume. `NAME.part.state` holds `SEGMENTS AT BYTES`, saved after each batch; running the same command again continues at segment AT (`resuming at segment N/M`). A state written for a different playlist size, or larger than the `.part` file, is ignored. `--no-resume` starts over. The `.part` is cut back to the saved size first, so bytes from an unfinished batch are never kept. Tested: killed at segment 6 and at segment 40 (twice in a row), resumed each time, output byte-identical to an uninterrupted run (181 segments, 52 MB).
 - `dl`: when bld-dl fails, `dl` runs it once more before falling back (bld-dl resumes from the kept partial file, so a dropped connection costs the missing part, not the whole download). The stall killer no longer deletes the partial file. `DL_RETRY=0` turns the retry off. Tested with a stand-in bld-dl that is killed on its first call: 2 calls, result 1800.06 s, no yt-dlp run.
