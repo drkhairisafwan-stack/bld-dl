@@ -1,0 +1,32 @@
+// Tests for the per-run DNS address cache (0.5.0). Other unit tests live in main.blood.
+namespace blood_dl
+
+/// A resolver that counts its calls and answers IPv6 before IPv4, like a real dual-stack host.
+priv layer CountingLookup(calls: std.sync.Shared<std.sync.Mutex<u64>>): http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        std.sync.Shared.with_mutex<u64, ()>(calls, |mut n: u64| { n += 1u64 })
+        ["2606:4700::1", "104.20.23.154"]
+    }
+}
+
+priv fn lookup_calls(calls: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(calls, |mut n: u64| -> u64 { n })
+}
+
+priv fn first_addr(host: str) -> str needs { http.HostLookup } fails { http.FetchError } {
+    http.HostLookup.resolve(host)?[0].clone()
+}
+
+test "per-run cache resolves each host once and keeps IPv4 first" {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex<u64>(move calls)
+    provide { CountingLookup(calls), std.sys.Clock.Test, std.sys.Random.Live, http.HostLookup.Cached(RUN_DNS_TTL_NS), Ipv4First } {
+        for _ in 0u64..4u64 {
+            assert first_addr("a.test")? == "104.20.23.154"
+        }
+        assert lookup_calls(calls) == 1u64
+        assert first_addr("b.test")? == "104.20.23.154"
+        assert first_addr("a.test")? == "104.20.23.154"
+        assert lookup_calls(calls) == 2u64
+    }
+}

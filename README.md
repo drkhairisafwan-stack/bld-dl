@@ -9,7 +9,7 @@
 
 A fast, small downloader written in [Blood](https://github.com/anomalyco/blood). It downloads direct files, HLS (including AES-128), DASH, subtitles and pages that embed their video, merges video and audio with ffmpeg, and writes metadata. It is still a **companion to yt-dlp for big sites**: it has no site-specific extractors, so for YouTube, TikTok, Instagram and the like let yt-dlp find the media URLs (`yt-dlp -J`) and let bld-dl download them (the `dl` wrapper does this).
 
-Status: **0.4.0, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
+Status: **0.5.0, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
 
 ## Install
 

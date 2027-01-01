@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0 - 2027-01-01
+- Changed: resolved addresses are cached per host for the life of one run (`http.HostLookup.Cached`, stacked between `http.DnsLookup` and `Ipv4First`). HLS and ranged downloads no longer repeat the DNS lookup on every new connection, which matters where the AAAA query waits up to 10 s (0.0.3 note in docs/FINDINGS.md). IPv4-first ordering, errors, output bytes, flags and exit codes are unchanged; failed lookups are not cached.
+- Tests: new `blood_dl_tests.blood` (resolve called once per host across several calls, IPv4 still first).
+
 ## 0.4.0 - 2027-01-01
 - New: subtitles. `--write-subs`, `--sub-langs LIST` (comma list, `all`, patterns like `en.*`; default `en.*,en`), `--embed-subs` (ffmpeg; mov_text for mp4, copy for mkv). Sources: HLS `TYPE=SUBTITLES` renditions (WebVTT segments joined, one header), DASH text AdaptationSets, HTML `<track>`.
 - New: `--write-info-json` (url, final_url, title, ext, filesize, content_type, duration, width/height/bandwidth, subtitles, headers without Cookie, version) and `--embed-metadata` (title and source URL via ffmpeg `-c copy`).
