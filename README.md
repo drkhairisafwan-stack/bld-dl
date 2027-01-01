@@ -2,7 +2,7 @@
 
 A fast, small downloader written in [Blood](https://github.com/anomalyco/blood). It is a **companion to yt-dlp, not a replacement**: it does the cases it supports (direct files, open HLS streams) faster and with less memory, and tells you to use yt-dlp for everything else.
 
-Status: **0.0.8, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
+Status: **0.1.0, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
 
 ## Install
 
@@ -24,6 +24,19 @@ bld-dl https://host/x.webm --no-page -o x.webm  # never scan an HTML page; exit 
 bld-dl https://host/big.mp4 --no-resume -o b.mp4 # ignore any partial download and start over
 bld-dl --version                                # print the version
 ```
+
+### Sites that need headers or cookies (TikTok and others)
+
+Some CDNs refuse a bare request. TikTok returns 403 unless the request carries the session cookies yt-dlp got while extracting. Pass the same request details yt-dlp would use:
+
+```sh
+bld-dl URL -H "Referer: https://site/page" -H "Accept: */*"   # any header, repeatable (--add-header)
+bld-dl URL --user-agent "Mozilla/5.0 ..." --referer https://site/page
+bld-dl URL --cookie "$(jq -r .cookies info.json)"             # yt-dlp's cookies field, or plain "a=1; b=2"
+bld-dl URL --cookies cookies.txt                              # Netscape cookies.txt
+```
+
+Cookies are only sent to hosts matching their Domain, Secure cookies only over https, and cross-origin redirects drop them. `ytinfo_check.py` runs one `yt-dlp -J` per link, downloads every selected format with bld-dl using those headers and cookies, and checks each file is byte-identical to yt-dlp's (TikTok, Instagram and YouTube pass).
 
 The `dl` wrapper (in this repo) adds batch and search:
 

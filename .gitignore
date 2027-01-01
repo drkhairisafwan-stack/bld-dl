@@ -5,3 +5,4 @@ bld-dl
 AGENTS.md
 .dsh-brief-*.md
 .verify-*.sh
+.scratch/

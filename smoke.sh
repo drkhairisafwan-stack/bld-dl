@@ -29,7 +29,9 @@ printf '999 5 100\n' > "$T/s.ts.part.state"; $BDL $HLS -o "$T/s.ts" 2>/dev/null;
 $BDL --version 2>/dev/null | grep -q '^bld-dl [0-9]'; ok "--version prints the version (rc 0)" $?
 $BDL --help >/dev/null 2>&1; ok "--help exits 0" $?
 $BDL $MP4 --bogus -o "$T/b" 2>/dev/null; [ $? = 2 ] && [ ! -e "$T/b" ]; ok "unknown option refused (rc 2), nothing downloaded" $?
-$BDL http://example.com/a.mp4 2>/dev/null; [ $? = 2 ]; ok "http:// refused (rc 2)" $?
+$BDL http://example.com/ -o "$T/h1" 2>/dev/null; [ $? = 3 ]; ok "http:// accepted (rc 3, no media)" $?
+$BDL ftp://example.com/a.mp4 2>/dev/null; [ $? = 2 ]; ok "other scheme refused (rc 2)" $?
+$BDL https://example.com/a.mp4 -H nocolon 2>/dev/null; [ $? = 2 ]; ok "header without colon refused (rc 2)" $?
 $BDL https://example.com/ -o "$T/x" 2>/dev/null; [ $? = 3 ]; ok "page without media (rc 3)" $?
 $BDL https://example.com/nope.mp4 2>/dev/null; [ $? = 1 ]; ok "404 (rc 1)" $?
 OGG=https://download.blender.org/peach/trailer/trailer_1080p.ogg

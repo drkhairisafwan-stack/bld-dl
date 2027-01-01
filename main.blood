@@ -1,11 +1,11 @@
 /// bld-dl: small video downloader in Blood. Direct media files, HLS (m3u8) playlists, and pages that embed a media URL.
 /// Not a yt-dlp replacement: no site extractors, no DRM, no encrypted HLS, no signature solving. `dl` falls back to yt-dlp.
-/// usage: bld-dl https://URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume]
+/// usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H "Name: value"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE]
 namespace blood_dl
 
 const MAX_BYTES: u64 = 1_073_741_824
 const CHUNK: u64 = 10_485_760
-const USAGE: str = "usage: bld-dl https://URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [--version]   (https only)"
+const USAGE: str = "usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H \"Name: value\"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE] [--version]   (http:// or https://)"
 const MAX_TOTAL: u64 = 8_589_934_592
 
 fn origin(base: str) -> str {
@@ -166,8 +166,226 @@ fn default_name(url: str, hls: bool) -> str {
     if name.is_empty() || !name.contains(".") { "video.mp4" } else { name }
 }
 
-fn fetch(url: str) -> http.ClientResponse needs { http.Client } fails { http.ClientError } {
-    http.Client.execute(http.ClientRequest.get(url).with_max_response_bytes(MAX_BYTES).with_timeout(http.ClientTimeout { total_ms: 1_800_000, idle_ms: 60_000 }))?
+const DEFAULT_UA: str = "Mozilla/5.0 (X11; Linux x86_64) bld-dl/0.1.0"
+
+/// One request header.
+pub struct Header { name: str, value: str }
+
+/// One cookie. An empty `domain` means "the host of the command-line URL only". `expires` is unix seconds, 0 for a session cookie.
+pub struct Cookie { name: str, value: str, domain: str, secure: bool, expires: i64 }
+
+/// Everything every request carries: extra headers, cookies, and the host of the command-line URL.
+pub struct Opts { headers: Vec<Header>, cookies: Vec<Cookie>, host: str }
+
+fn lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+fn strip_dot(s: str) -> str {
+    if s.starts_with(".") { s[1..s.len()].clone() } else { s.clone() }
+}
+
+/// Value without one pair of surrounding double quotes (yt-dlp sends `a=b==`, not `a="b=="`).
+fn unquote(v: str) -> str {
+    if v.len() >= 2 && v.byte(0) == 34 && v.byte(v.len() - 1) == 34 { v[1..v.len() - 1].clone() } else { v.clone() }
+}
+
+/// Lower-case host of a URL: no scheme, userinfo, port, path or query.
+pub fn host_of(url: str) -> str {
+    let s = url.find("://") ?? url.len()
+    let start: u64 = if s >= url.len() { 0 } else { s + 3 }
+    let e = start
+    while e < url.len() && url.byte(e) != 47 && url.byte(e) != 63 && url.byte(e) != 35 {
+        e += 1
+    }
+    let auth = url[start..e].clone()
+    let at = auth.find("@") ?? auth.len()
+    let hp = if at < auth.len() { auth[at + 1..auth.len()].clone() } else { auth.clone() }
+    let host = hp.clone()
+    if hp.starts_with("[") {
+        let rb = hp.find("]") ?? hp.len()
+        host = if rb < hp.len() { hp[0..rb + 1].clone() } else { hp.clone() }
+    } else {
+        let c = hp.find(":") ?? hp.len()
+        host = hp[0..c].clone()
+    }
+    lower(host)
+}
+
+/// `Name: value` (the value may contain colons); None when there is no colon or no name.
+pub fn parse_header(s: str) -> Option<Header> {
+    let c = s.find(":") ?? s.len()
+    if c == 0 || c >= s.len() { return .None }
+    let name = s[0..c].trim().clone()
+    if name.is_empty() { return .None }
+    .Some(Header { name: name, value: s[c + 1..s.len()].trim().clone() })
+}
+
+pub fn has_header(hs: Vec<Header>, name: str) -> bool {
+    let want = lower(name)
+    let found = false
+    for h in hs {
+        if lower(h.name) == want { found = true }
+    }
+    found
+}
+
+/// `hs` with every header called `name` (any case) replaced by this one, so a header is never sent twice.
+pub fn set_header(hs: Vec<Header>, name: str, value: str) -> Vec<Header> {
+    let want = lower(name)
+    let out: Vec<Header> = []
+    for h in hs {
+        if lower(h.name) != want { out.push(Header { name: h.name.clone(), value: h.value.clone() }) }
+    }
+    out.push(Header { name: name.clone(), value: value.clone() })
+    out
+}
+
+/// The user's headers plus the default user agent, unless the user gave their own.
+pub fn with_default_ua(hs: Vec<Header>) -> Vec<Header> {
+    if has_header(hs, "user-agent") {
+        let out: Vec<Header> = []
+        for h in hs {
+            out.push(Header { name: h.name.clone(), value: h.value.clone() })
+        }
+        return out
+    }
+    set_header(hs, "user-agent", DEFAULT_UA)
+}
+
+fn push_cookie(mut out: Vec<Cookie>, have: bool, name: str, value: str, domain: str, secure: bool, expires: i64, now: i64) {
+    if have && !name.is_empty() && !(expires != 0 && expires < now) {
+        out.push(Cookie { name: name.clone(), value: value.clone(), domain: domain.clone(), secure: secure, expires: expires })
+    }
+}
+
+/// Cookies from `a=1; b=2` or from yt-dlp's Set-Cookie-like field (`n=v; Domain=..; Path=/; Secure; Expires=N; n2=v2; ..`).
+/// Attribute tokens belong to the preceding cookie; expired cookies (Expires < now) are dropped.
+pub fn parse_cookie_field(s: str, now: i64) -> Vec<Cookie> {
+    let out: Vec<Cookie> = []
+    let have = false
+    let name = ""
+    let value = ""
+    let domain = ""
+    let secure = false
+    let expires: i64 = 0
+    for raw in s.split(";") {
+        let p = raw.trim()
+        if !p.is_empty() {
+            let eq = p.find("=") ?? p.len()
+            let key = lower(p[0..eq].trim())
+            let val = if eq < p.len() { p[eq + 1..p.len()].trim().clone() } else { "" }
+            let attr = have && (key == "domain" || key == "path" || key == "expires" || key == "max-age" || key == "secure" || key == "httponly" || key == "samesite")
+            if attr {
+                if key == "domain" {
+                    domain = lower(strip_dot(val))
+                } else if key == "expires" {
+                    expires = val.parse_i64() ?? 0
+                } else if key == "max-age" {
+                    let n = val.parse_i64() ?? 0
+                    expires = if n <= 0 { 1 } else { now + n }
+                } else if key == "secure" {
+                    secure = true
+                }
+            } else if eq > 0 && eq < p.len() {
+                push_cookie(mut out, have, name, value, domain, secure, expires, now)
+                name = p[0..eq].trim().clone()
+                value = unquote(val)
+                domain = ""
+                secure = false
+                expires = 0
+                have = true
+            }
+        }
+    }
+    push_cookie(mut out, have, name, value, domain, secure, expires, now)
+    out
+}
+
+/// Netscape cookies.txt: tab-separated domain, include-subdomains, path, secure, expiry, name, value. `#HttpOnly_` lines count, other `#` lines and blanks do not.
+pub fn parse_netscape(text: str, now: i64) -> Vec<Cookie> {
+    let out: Vec<Cookie> = []
+    for raw in text.lines() {
+        let line0 = raw.trim()
+        let line = if line0.starts_with("#HttpOnly_") { line0[10..line0.len()].clone() } else { line0.clone() }
+        if !line.is_empty() && !line.starts_with("#") {
+            let f = line.split("\t")
+            if f.len() >= 6 {
+                let value = if f.len() >= 7 { unquote(f[6].trim()) } else { "" }
+                push_cookie(mut out, true, f[5].trim().clone(), value, lower(strip_dot(f[0].trim())), lower(f[3].trim()) == "true", f[4].trim().parse_i64() ?? 0, now)
+            }
+        }
+    }
+    out
+}
+
+/// Visible ASCII (and space) without `;`: anything else would make an invalid header, so that cookie is not sent.
+fn cookie_safe(s: str) -> bool {
+    let ok = true
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32 || b > 126 || b == 59 { ok = false }
+        i += 1
+    }
+    ok
+}
+
+fn domain_ok(host: str, domain: str, origin: str) -> bool {
+    if domain.is_empty() { return host == origin }
+    host == domain || host.ends_with(".${domain}")
+}
+
+/// Value of the `Cookie` header for a request to `url`: domain must match (host equals it or ends with `.domain`), Secure needs https,
+/// a cookie without a domain goes to `origin` (host of the command-line URL) only. Empty when nothing applies.
+pub fn cookie_header(cs: Vec<Cookie>, url: str, origin: str) -> str {
+    let host = host_of(url)
+    let https = lower(url).starts_with("https://")
+    let out = ""
+    for c in cs {
+        if domain_ok(host, c.domain, origin) && (https || !c.secure) && cookie_safe(c.name) && cookie_safe(c.value) {
+            out = if out.is_empty() { "${c.name}=${c.value}" } else { "${out}; ${c.name}=${c.value}" }
+        }
+    }
+    out
+}
+
+fn join_cookies(a: Vec<Cookie>, b: Vec<Cookie>) -> Vec<Cookie> {
+    let out: Vec<Cookie> = []
+    for c in a {
+        out.push(Cookie { name: c.name.clone(), value: c.value.clone(), domain: c.domain.clone(), secure: c.secure, expires: c.expires })
+    }
+    for c in b {
+        out.push(Cookie { name: c.name.clone(), value: c.value.clone(), domain: c.domain.clone(), secure: c.secure, expires: c.expires })
+    }
+    out
+}
+
+fn req_strict(url: str, o: Opts) -> http.ClientRequest fails { http.InvalidHeader } {
+    let r = http.ClientRequest.get(url)
+    for h in o.headers {
+        r = r.with_header(h.name, h.value)?
+    }
+    let ck = cookie_header(o.cookies, url, o.host)
+    if !ck.is_empty() {
+        r = r.with_header("cookie", ck)?
+    }
+    r
+}
+
+/// A GET carrying the user's headers and the cookies that apply to `url`. Headers are validated once in `main`, so the fallback is never used.
+fn req(url: str, o: Opts) -> http.ClientRequest {
+    try { req_strict(url, o)? } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => http.ClientRequest.get(url),
+    }
+}
+
+fn read_text_or_none(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
+
+fn fetch(url: str, o: Opts) -> http.ClientResponse needs { http.Client } fails { http.ClientError } {
+    http.Client.execute(req(url, o).with_max_response_bytes(MAX_BYTES).with_timeout(http.ClientTimeout { total_ms: 1_800_000, idle_ms: 60_000 }))?
 }
 
 /// Milliseconds to wait before try number `attempt` (1-based): none, then 1 s, then 3 s.
@@ -180,16 +398,16 @@ fn pause(attempt: u64) needs { std.sys.Clock } {
 }
 
 /// Up to 3 tries with backoff; empty when the first two come back empty or fail, the third may fail loudly.
-fn fetch_seg(url: str) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { http.ClientError } {
+fn fetch_seg(url: str, o: Opts) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { http.ClientError } {
     let n: u64 = 1
     while n < 3 {
         pause(n)
-        let got: Vec<u8> = try { ok_bytes(url)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => [] }
+        let got: Vec<u8> = try { ok_bytes(url, o)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => [] }
         if !got.is_empty() { return got }
         n += 1
     }
     pause(3)
-    ok_bytes(url)?
+    ok_bytes(url, o)?
 }
 
 /// Average speed in MB/s with one decimal ("0.0" when no time has passed).
@@ -232,31 +450,31 @@ pub fn range_total(h: str) -> u64 {
     digits_after(h, "/")
 }
 
-fn fetch_range(url: str, a: u64, b: u64) -> http.ClientResponse needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
-    http.Client.execute(http.ClientRequest.get(url).with_max_response_bytes(CHUNK + 1024).with_timeout(http.ClientTimeout { total_ms: 600_000, idle_ms: 60_000 }).with_header("range", "bytes=${a}-${b}")?)?
+fn fetch_range(url: str, a: u64, b: u64, o: Opts) -> http.ClientResponse needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    http.Client.execute(req(url, o).with_max_response_bytes(CHUNK + 1024).with_timeout(http.ClientTimeout { total_ms: 600_000, idle_ms: 60_000 }).with_header("range", "bytes=${a}-${b}")?)?
 }
 
 /// Fetch a..=b and write it at offset `a` straight away; returns bytes written, 0 on a failed or short chunk.
 /// Writes straight from the response buffer (no extra copy), so peak memory is about one buffer per job.
-fn chunk_to(url: str, fd: std.os.Fd, a: u64, b: u64) -> u64 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { http.ClientError } {
+fn chunk_to(url: str, fd: std.os.Fd, a: u64, b: u64, o: Opts) -> u64 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { http.ClientError } {
     let n: u64 = 1
     while n < 3 {
         pause(n)
-        let w: u64 = try { write_range(url, fd, a, b)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => 0 }
+        let w: u64 = try { write_range(url, fd, a, b, o)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => 0 }
         if w > 0 { return w }
         n += 1
     }
     pause(3)
-    write_range(url, fd, a, b)?
+    write_range(url, fd, a, b, o)?
 }
 
 /// One try: 0 unless the server answered 206 with exactly b-a+1 bytes and all of them reached the disk.
 /// The body is streamed in 256 KiB pieces, each written at its offset as it arrives, so memory per job stays small.
-fn write_range(url: str, fd: std.os.Fd, a: u64, b: u64) -> u64 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { http.ClientError } {
-    let req = try { http.ClientRequest.get(url).with_max_response_bytes(CHUNK + 1024).with_timeout(http.ClientTimeout { total_ms: 600_000, idle_ms: 60_000 }).with_header("range", "bytes=${a}-${b}")? } catch {
+fn write_range(url: str, fd: std.os.Fd, a: u64, b: u64, o: Opts) -> u64 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { http.ClientError } {
+    let rq = try { req_strict(url, o)?.with_max_response_bytes(CHUNK + 1024).with_timeout(http.ClientTimeout { total_ms: 600_000, idle_ms: 60_000 }).with_header("range", "bytes=${a}-${b}")? } catch {
         http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return 0,
     }
-    let (status, headers, body) = http.Client.open(req)?.into_parts()
+    let (status, headers, body) = http.Client.open(rq)?.into_parts()
     let want = b - a + 1
     let got: u64 = 0
     let ok = status == 206
@@ -303,8 +521,8 @@ fn wait_if_limited(r: http.ClientResponse) needs { std.sys.Clock } {
 }
 
 /// Body of a 2xx response; an error status yields an empty body so the caller retries then fails.
-fn ok_bytes(url: str) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { http.ClientError } {
-    let r = fetch(url)?
+fn ok_bytes(url: str, o: Opts) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { http.ClientError } {
+    let r = fetch(url, o)?
     if r.status >= 200 && r.status < 300 { return r.bytes().to_vec() }
     wait_if_limited(r)
     []
@@ -312,19 +530,19 @@ fn ok_bytes(url: str) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { ht
 
 /// First request asks for the first chunk only, so a big media file is never held whole in memory.
 /// A 206 for something that is not media (playlist, page) is re-fetched in full.
-fn first_fetch(url: str) -> http.ClientResponse needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
-    let r = fetch_range(url, 0, CHUNK - 1)?
+fn first_fetch(url: str, o: Opts) -> http.ClientResponse needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let r = fetch_range(url, 0, CHUNK - 1, o)?
     let ctype = r.header("content-type") ?? ""
-    if r.status == 206 && !(is_media_type(url, ctype) && !is_hls(url, ctype)) { fetch(url)? } else { r }
+    if r.status == 206 && !(is_media_type(url, ctype) && !is_hls(url, ctype)) { fetch(url, o)? } else { r }
 }
 
-fn download(url: str, out: str, depth: u64, workers: u64, resume: bool) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
-    let r = first_fetch(url)?
+fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
+    let r = first_fetch(url, o)?
     let tries: u64 = 1
     while (r.status == 429 || r.status == 503) && tries < 3 {
         std.sys.Stdio.eprintln("bld-dl: HTTP ${r.status}, server asks to wait; retrying")
         wait_if_limited(r)
-        r = first_fetch(url)?
+        r = first_fetch(url, o)?
         tries += 1
     }
     if r.status < 200 || r.status >= 300 {
@@ -340,7 +558,7 @@ fn download(url: str, out: str, depth: u64, workers: u64, resume: bool) -> u8 ne
         }
         let variant = best_variant(text, url)
         if !variant.is_empty() {
-            return download(variant, out, depth, workers, resume)?
+            return download(variant, out, depth, workers, resume, o)?
         }
         let segs = segments(text, url)
         if segs.is_empty() {
@@ -370,7 +588,7 @@ fn download(url: str, out: str, depth: u64, workers: u64, resume: bool) -> u8 ne
         while at < segs.len() {
             let n = std.num.min(workers, segs.len() - at)
             let base = at
-            let got = std.tasks.all_n(n, n, |k| { try fetch_seg(segs[base + k].clone()) })?
+            let got = std.tasks.all_n(n, n, |k| { try fetch_seg(segs[base + k].clone(), o) })?
             for g in got {
                 if g.is_empty() {
                     std.sys.Stdio.eprintln("bld-dl: segment failed (HTTP error or empty), aborting; ${at}/${segs.len()} segments kept in ${part}, run the same command again to resume")
@@ -426,7 +644,7 @@ fn download(url: str, out: str, depth: u64, workers: u64, resume: bool) -> u8 ne
             let n = std.num.min(workers, left)
             let base = off
             // each task writes its own chunk at its offset, so a batch never holds all its chunks at once
-            let got = std.tasks.all_n(n, workers, |k| { try chunk_to(url, fd, base + k * CHUNK, std.num.min(total - 1, base + (k + 1) * CHUNK - 1)) })?
+            let got = std.tasks.all_n(n, workers, |k| { try chunk_to(url, fd, base + k * CHUNK, std.num.min(total - 1, base + (k + 1) * CHUNK - 1), o) })?
             for g in got {
                 if g == 0 {
                     std.sys.Stdio.eprintln("bld-dl: chunk failed or short, aborting; ${off / 1048576} MiB kept in ${part}, run the same command again to resume")
@@ -452,7 +670,7 @@ fn download(url: str, out: str, depth: u64, workers: u64, resume: bool) -> u8 ne
         return 3
     }
     std.sys.Stdio.eprintln("bld-dl: found ${found.len()} media URL(s); using ${found[0]}")
-    download(found[0].clone(), out, depth + 1, workers, resume)?
+    download(found[0].clone(), out, depth + 1, workers, resume, o)?
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
@@ -464,6 +682,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
     let resume = true
     let info = ""
     let jobs: u64 = 8
+    let hdrs: Vec<Header> = []
+    let cookie_strs: Vec<str> = []
+    let cookie_files: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
@@ -479,8 +700,29 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
             nopage = true
         } else if a == "--no-resume" {
             resume = false
+        } else if (a == "-H" || a == "--add-header") && i + 1 < args.len() {
+            let ph = parse_header(args[i + 1])
+            if ph.is_none() {
+                std.sys.Stdio.eprintln("bld-dl: bad header (want \"Name: value\"): ${args[i + 1]}")
+                return 2
+            }
+            let h = ph.unwrap_or(Header { name: "", value: "" })
+            hdrs = set_header(hdrs, h.name, h.value)
+            i += 1
+        } else if a == "--user-agent" && i + 1 < args.len() {
+            hdrs = set_header(hdrs, "user-agent", args[i + 1])
+            i += 1
+        } else if a == "--referer" && i + 1 < args.len() {
+            hdrs = set_header(hdrs, "referer", args[i + 1])
+            i += 1
+        } else if a == "--cookie" && i + 1 < args.len() {
+            cookie_strs.push(args[i + 1].clone())
+            i += 1
+        } else if a == "--cookies" && i + 1 < args.len() {
+            cookie_files.push(args[i + 1].clone())
+            i += 1
         } else if a == "--version" {
-            info = "bld-dl 0.0.8"
+            info = "bld-dl 0.1.0"
         } else if a == "-h" || a == "--help" {
             info = USAGE
         } else if a.starts_with("-") && a.len() > 1 {
@@ -499,21 +741,39 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
         }
         return 0
     }
-    if !url.starts_with("https://") {
+    let lu = lower(url)
+    if !(lu.starts_with("https://") || lu.starts_with("http://")) {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+    let cookies: Vec<Cookie> = []
+    for cs in cookie_strs {
+        cookies = join_cookies(cookies, parse_cookie_field(cs, now))
+    }
+    for cf in cookie_files {
+        let t = read_text_or_none(cf)
+        if t.is_none() {
+            std.sys.Stdio.eprintln("bld-dl: cannot read cookies file ${cf}")
+            return 2
+        }
+        cookies = join_cookies(cookies, parse_netscape(t.unwrap_or(""), now))
+    }
+    let opts = Opts { headers: with_default_ua(hdrs), cookies: cookies, host: host_of(url) }
     try {
-        provide { std.tasks.PoolTasks, http.DnsLookup, Ipv4First, tls.Unaudited, http.Client.Live, http.Client.Redirects(http.RedirectConfig {}), http.Client.DefaultHeader("user-agent", "Mozilla/5.0 (X11; Linux x86_64) bld-dl/0.0.8") } {
+        // Client.Live refuses cleartext (RequestError.Insecure); ClientFetch allows it only for an http:// command-line URL.
+        // https->http redirects stay refused (RedirectConfig.allow_https_downgrade = false).
+        provide { std.tasks.PoolTasks, http.DnsLookup, Ipv4First, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: lu.starts_with("http://") }), http.Client.Redirects(http.RedirectConfig {}) } {
+            let chk = req_strict(url, opts)?
             if list {
-                let found = find_media(fetch(url)?.text()?)
+                let found = find_media(fetch(url, opts)?.text()?)
                 for u in found {
                     std.sys.Stdio.write_out(std.bytes.of_str("${u}\n"))?
                 }
                 return if found.is_empty() { 3 } else { 0 }
             }
             // --no-page: never scan an HTML page for links (callers like `dl` hand pages to yt-dlp)
-            return download(url, out, if nopage { 1 } else { 0 }, jobs, resume)?
+            return download(url, out, if nopage { 1 } else { 0 }, jobs, resume, opts)?
         }
     } catch {
         http.ClientError.Request { kind, .. } => {
@@ -524,7 +784,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
             std.sys.Stdio.eprintln("bld-dl: HTTP ${status}")
             1
         },
-        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => 2,
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
+            std.sys.Stdio.eprintln("bld-dl: invalid header (name or value has bytes HTTP does not allow)")
+            2
+        },
         std.sys.IoError { path: p, .. } => {
             std.sys.Stdio.eprintln("bld-dl: cannot write ${p}")
             1
@@ -619,4 +882,109 @@ test "parse_hls_state accepts only a state that matches the playlist" {
     assert parse_hls_state("181 182 5", 181) == (0, 0)
     assert parse_hls_state("junk", 181) == (0, 0)
     assert parse_hls_state("", 181) == (0, 0)
+}
+
+test "yt-dlp cookies field: 3 cookies, quotes stripped, attributes kept with their cookie" {
+    let f = "ttwid=1%7C9llABC; Domain=.tiktok.com; Path=/; Secure; Expires=1829881840; tt_csrf_token=ZAb8x; Domain=.tiktok.com; Path=/; Secure; tt_chain_token=\"EXAMPLEtoken+0000abcd==\"; Domain=.tiktok.com; Path=/; Secure; Expires=1814329840"
+    let cs = parse_cookie_field(f, 1_700_000_000)
+    assert cs.len() == 3
+    assert cs[0].name == "ttwid"
+    assert cs[0].value == "1%7C9llABC"
+    assert cs[1].name == "tt_csrf_token"
+    assert cs[2].name == "tt_chain_token"
+    assert cs[2].value == "EXAMPLEtoken+0000abcd=="
+    assert cs[0].domain == "tiktok.com"
+    assert cs[2].domain == "tiktok.com"
+    assert cs[1].secure
+    assert cs[0].expires == 1829881840
+    assert cs[1].expires == 0
+}
+
+test "cookie header follows domain and Secure" {
+    let f = "ttwid=1%7C9llABC; Domain=.tiktok.com; Path=/; Secure; Expires=1829881840; tt_csrf_token=ZAb8x; Domain=.tiktok.com; Path=/; Secure; tt_chain_token=\"EXAMPLEtoken+0000abcd==\"; Domain=.tiktok.com; Path=/; Secure; Expires=1814329840"
+    let cs = parse_cookie_field(f, 1_700_000_000)
+    let h = cookie_header(cs, "https://v19-webapp-prime.tiktok.com/video/x.mp4?a=1", "www.tiktok.com")
+    assert h == "ttwid=1%7C9llABC; tt_csrf_token=ZAb8x; tt_chain_token=EXAMPLEtoken+0000abcd=="
+    assert cookie_header(cs, "https://tiktok.com/", "www.tiktok.com") == h
+    assert cookie_header(cs, "https://evil-tiktok.com/", "www.tiktok.com") == ""
+    assert cookie_header(cs, "https://tiktok.com.evil.com/", "www.tiktok.com") == ""
+    assert cookie_header(cs, "http://v19.tiktok.com/x", "www.tiktok.com") == ""
+    assert cookie_header(cs, "HTTPS://V19.TikTok.com:8443/x", "www.tiktok.com") == h
+}
+
+test "plain cookies go to the command-line host only" {
+    let cs = parse_cookie_field("a=1; b=2", 1_700_000_000)
+    assert cs.len() == 2
+    assert cs[0].domain == ""
+    assert cookie_header(cs, "https://www.tiktok.com/v", "www.tiktok.com") == "a=1; b=2"
+    assert cookie_header(cs, "http://www.tiktok.com/v", "www.tiktok.com") == "a=1; b=2"
+    assert cookie_header(cs, "https://cdn.tiktok.com/v", "www.tiktok.com") == ""
+}
+
+test "expired cookies are dropped" {
+    let cs = parse_cookie_field("old=1; Domain=x.com; Expires=100; new=2; Domain=x.com; Expires=4000000000; gone=3; Max-Age=0; keep=4; Max-Age=60", 1_700_000_000)
+    assert cs.len() == 2
+    assert cs[0].name == "new"
+    assert cs[1].name == "keep"
+    assert cs[1].expires == 1_700_000_060
+}
+
+test "netscape cookies.txt lines" {
+    let t = "# Netscape HTTP Cookie File\n\n.example.com\tTRUE\t/\tTRUE\t4000000000\tsid\tabc\n#HttpOnly_.example.com\tTRUE\t/\tFALSE\t0\ttok\t\"q\"\r\n# comment\n.old.com\tTRUE\t/\tFALSE\t100\tx\ty\nshort\tline\n"
+    let cs = parse_netscape(t, 1_700_000_000)
+    assert cs.len() == 2
+    assert cs[0].name == "sid"
+    assert cs[0].value == "abc"
+    assert cs[0].domain == "example.com"
+    assert cs[0].secure
+    assert cs[0].expires == 4000000000
+    assert cs[1].name == "tok"
+    assert cs[1].value == "q"
+    assert !cs[1].secure
+    assert cookie_header(cs, "https://www.example.com/", "other.org") == "sid=abc; tok=q"
+    assert cookie_header(cs, "http://www.example.com/", "other.org") == "tok=q"
+}
+
+test "header argument parsing" {
+    let h = parse_header("Referer: https://x/y").unwrap_or(Header { name: "", value: "" })
+    assert h.name == "Referer"
+    assert h.value == "https://x/y"
+    assert parse_header("NoColonHere").is_none()
+    assert parse_header(": value").is_none()
+    let e = parse_header("X-Empty:").unwrap_or(Header { name: "", value: "?" })
+    assert e.name == "X-Empty"
+    assert e.value == ""
+}
+
+test "user user-agent replaces the default, exactly one is sent" {
+    let d = with_default_ua([])
+    assert d.len() == 1
+    assert d[0].value == DEFAULT_UA
+    assert DEFAULT_UA.ends_with("bld-dl/0.1.0")
+    let u = with_default_ua(set_header(set_header([], "Accept", "*/*"), "User-Agent", "curl/8"))
+    assert u.len() == 2
+    assert u[0].name == "Accept"
+    assert u[1].name == "User-Agent"
+    assert u[1].value == "curl/8"
+    let l = with_default_ua(set_header(set_header([], "USER-AGENT", "one"), "user-agent", "two"))
+    assert l.len() == 1
+    assert l[0].value == "two"
+}
+
+test "non-ASCII cookie and header values do not trap" {
+    let cs = parse_cookie_field("n=héllo; m=日本; ok=1", 1_700_000_000)
+    assert cs.len() == 3
+    assert cs[0].value == "héllo"
+    assert cookie_header(cs, "https://a.com/", "a.com") == "ok=1"
+    let h = parse_header("X-Name: värde 日本").unwrap_or(Header { name: "", value: "" })
+    assert h.name == "X-Name"
+    assert h.value == "värde 日本"
+    assert host_of("https://hé.com/日") == "hé.com"
+    assert parse_netscape(".é.com\tTRUE\t/\tFALSE\t0\tn\tvé\n", 1).len() == 1
+}
+
+test "host_of strips scheme, userinfo, port, path and lowercases" {
+    assert host_of("https://User:pw@Www.Example.com:8443/a?b=c#d") == "www.example.com"
+    assert host_of("http://a.com?x=1") == "a.com"
+    assert host_of("https://[::1]:80/x") == "[::1]"
 }

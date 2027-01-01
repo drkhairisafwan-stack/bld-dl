@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0 - 2027-01-01
+- New: request details from yt-dlp. `-H/--add-header "Name: value"` (repeatable, sent on every request incl. range chunks and HLS), `--user-agent`, `--referer`, `--cookie STR` (plain `a=1; b=2` or yt-dlp's cookies field with Domain/Path/Secure/Expires attributes, quotes stripped), `--cookies FILE` (Netscape cookies.txt, `#HttpOnly_` ok). A user `User-Agent` replaces the default; a header without a colon is rc 2.
+- Cookies are sent per request URL: Domain must equal the host or be a parent (`.domain`), Secure only over https, a cookie without Domain only to the command-line host, expired ones dropped. Cookies with non-ASCII or control bytes are skipped (not sent). Cross-origin redirects still strip Cookie.
+- New: `http://` URLs are accepted (other schemes rc 2). `http.Client.Live` refuses cleartext, so the client is now `http.ClientFetch` with `allow_http` set only for an `http://` command-line URL; https->http redirects are still refused.
+- Verified: TikTok, Instagram reel (video + audio) and YouTube short (video + audio) byte-identical to yt-dlp; smoke 32/32.
+- Tests: 21 unit tests (new: cookie parsing/matching, Netscape, headers, user agent, non-ASCII); `ytinfo_check.py` compares against yt-dlp.
+
 ## 0.0.9 - 2027-01-01
 - `dl`: the stall watchdog checked bld-dl once a second, so every download took at least 1 s even when bld-dl finished in 0.3 s. It now checks for exit every 0.1 s (stall still measured per second, `DL_STALL` unchanged). Instagram reel (2 MB, video + audio), 5 alternating runs: old `dl` 5.45-5.90 s, new 3.51-3.97 s (with the yt-dlp onedir build, below), plain yt-dlp 5.01-5.87 s. Decoded output identical (ffmpeg md5).
 - Host note: yt-dlp startup was 2.1 s of every extraction (the onefile binary unpacks itself each run). The onedir build of the same release starts in 1.0 s; `~/.local/bin/yt-dlp` now points to it (`~/.hermes/tools/yt-dlp-fast/update.sh` updates it; `yt-dlp -U` does not work on onedir).
