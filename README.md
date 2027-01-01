@@ -1,4 +1,9 @@
-<p align="center"><img src="docs/logo.svg" alt="bld-dl" width="360"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/logo-dark.svg">
+    <img src="docs/logo/logo-light.svg" alt="bld-dl" width="380">
+  </picture>
+</p>
 
 # bld-dl
 
