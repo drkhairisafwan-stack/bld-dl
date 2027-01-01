@@ -7,13 +7,13 @@
 
 # bld-dl
 
-A fast, small downloader written in [Blood](https://github.com/anomalyco/blood). It is a **companion to yt-dlp, not a replacement**: it does the cases it supports (direct files, open HLS streams) faster and with less memory, and tells you to use yt-dlp for everything else.
+A fast, small downloader written in [Blood](https://github.com/anomalyco/blood). It downloads direct files, HLS (including AES-128), DASH, subtitles and pages that embed their video, merges video and audio with ffmpeg, and writes metadata. It is still a **companion to yt-dlp for big sites**: it has no site-specific extractors, so for YouTube, TikTok, Instagram and the like let yt-dlp find the media URLs (`yt-dlp -J`) and let bld-dl download them (the `dl` wrapper does this).
 
-Status: **0.1.0, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
+Status: **0.4.0, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
 
 ## Install
 
-Needs Blood 0.0.28+ and Clang 16+.
+Needs Blood 0.0.28+ and Clang 16+ to build. At run time, `openssl` is needed for AES-128 HLS and `ffmpeg` for merging, embedding subtitles and embedding metadata.
 
 ```sh
 blood build -o bld-dl      # ~2 MB static-ish binary
@@ -29,8 +29,35 @@ bld-dl https://host/stream.m3u8 -j 4 -o v.ts    # choose parallelism (1-64, defa
 bld-dl https://host/page --list                 # print media URLs found in the page source
 bld-dl https://host/x.webm --no-page -o x.webm  # never scan an HTML page; exit 3 instead
 bld-dl https://host/big.mp4 --no-resume -o b.mp4 # ignore any partial download and start over
+bld-dl https://host/big.mp4 --limit-rate 2M -o b.mp4  # cap speed (bytes/s; K and M are 1024-based)
 bld-dl --version                                # print the version
 ```
+
+### DASH, separate audio and merging
+
+```sh
+bld-dl https://host/manifest.mpd -o video.mp4   # best video + best audio, merged with ffmpeg (-c copy)
+bld-dl https://host/master.m3u8 -o video.mp4    # HLS with a separate audio rendition: merged the same way
+bld-dl VIDEO_URL --audio AUDIO_URL -o out.mp4   # merge two direct files
+bld-dl URL.mpd --merge-format mkv -o out.mkv    # mkv instead of mp4
+bld-dl URL.mpd --no-merge -o out.mp4            # keep video and audio as separate files
+bld-dl URL.mpd --keep-parts -o out.mp4          # merge but keep the separate files too
+```
+
+Static DASH is supported: SegmentTemplate (`$Number$`, `$Time$`, `$RepresentationID$`, `$Bandwidth$`, with or without SegmentTimeline), SegmentList and single-file BaseURL/SegmentBase. AES-128 HLS keys are fetched with the same headers and cookies and segments are decrypted with `openssl`; explicit IVs and sequence-number IVs both work, and resume still works.
+
+### Subtitles, metadata and pages
+
+```sh
+bld-dl URL --write-subs                          # subtitles (default languages en.*,en)
+bld-dl URL --write-subs --sub-langs all          # every language; or e.g. --sub-langs en,ms
+bld-dl URL --embed-subs -o video.mkv             # mux subtitles into the file with ffmpeg
+bld-dl URL --write-info-json                     # NAME.info.json (url, title, size, duration, variant, subtitles; never cookies)
+bld-dl URL --embed-metadata                      # title and source URL written into the file
+bld-dl https://host/article --list               # media found on a page and where it came from
+```
+
+Subtitles come from HLS subtitle renditions (WebVTT segments joined into one `.vtt`), DASH text tracks and `<track>` elements. When the URL is an HTML page, bld-dl looks for the video in JSON-LD `VideoObject`, `og:video`, `twitter:player:stream`, `<video>`/`<source>`, then any media link in the page.
 
 ### Sites that need headers or cookies (TikTok and others)
 
@@ -54,21 +81,20 @@ dl search:"AI Microdrama" -n 5   # first 5 YouTube results (default 5)
 
 Large direct files and HLS streams are written to `FILE.part` and renamed to `FILE` only when complete, so a failed run never leaves a half file under the final name. For large direct files an interrupted run keeps `FILE.part` plus `FILE.part.state` (`TOTAL DONE`); running the same command again resumes from the last completed batch (`--no-resume` starts over). An interrupted HLS run likewise keeps `FILE.part` and `FILE.part.state` (`SEGMENTS AT BYTES`) and resumes at the saved segment. Each chunk or segment is tried up to 3 times (1 s, then 3 s pause). When the server answers 429 or 503, bld-dl waits as long as its `Retry-After` header asks (default 5 s, at most 60 s) and says so. Large direct files are streamed to disk in 256 KiB pieces, so memory stays flat whatever the file size. Progress lines show the average speed, e.g. `bld-dl: 20 / 26 MiB, 8.1 MB/s`.
 
-Exit codes: `0` ok, `1` network/HTTP/write error, `2` bad usage (https only), `3` no media found, `4` encrypted HLS, `5` size cap hit.
+Exit codes: `0` ok, `1` network/HTTP/write error, `2` bad usage, `3` no media found, `4` not supported (DRM, SAMPLE-AES, live DASH, a bad AES key, or no `openssl`), `5` size cap hit, `6` ffmpeg missing or failed (separate files are kept).
 
 HLS output is MPEG-TS written in playlist order. Remux if you want MP4: `ffmpeg -i video.ts -c copy video.mp4`.
 
-## What it does not do (use yt-dlp)
+## What it still does not do
 
-| Not supported | Why |
+| Not supported | Instead |
 |---|---|
-| Site extractors (YouTube, TikTok, Facebook, Instagram, ...) | Out of scope; yt-dlp has thousands |
-| Encrypted HLS (AES-128, DRM), DASH | Not implemented (exit 4) |
-| Merging separate video and audio | Not in bld-dl; the `dl` wrapper does it with ffmpeg |
-| Cookies, logins, private links | Deliberately excluded because of unaudited TLS |
-| `http://` | Refused on purpose |
-| Resume of small single-response files | Only large direct files (ranged) and HLS streams resume |
-| Bandwidth cap, subtitles, metadata | Not implemented |
+| Site-specific extractors (YouTube, TikTok, Instagram, Facebook, ...) | Let yt-dlp extract (`yt-dlp -J`) and pass its URLs, headers and cookies to bld-dl; the `dl` wrapper does this |
+| DRM: Widevine, PlayReady, FairPlay, SAMPLE-AES, DASH ContentProtection | Not supported and not planned (exit 4) |
+| Live DASH (dynamic MPD) | Exit 4 |
+| Logging in to sites | Pass cookies from your browser or yt-dlp (`--cookies`, `--cookie`) |
+| Redirects or BaseURLs from https down to http | Refused on purpose |
+| Format conversion, audio extraction, thumbnails, SponsorBlock | Use yt-dlp or ffmpeg |
 
 Caps: 1 GiB per file, 8 GiB per HLS stream.
 

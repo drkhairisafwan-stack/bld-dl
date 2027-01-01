@@ -1,12 +1,13 @@
 /// bld-dl: small video downloader in Blood. Direct media files, HLS (m3u8) playlists, static DASH (.mpd), and pages that embed a media URL.
 /// Separate video and audio (DASH, HLS with an audio rendition, or `--audio URL`) are merged with `ffmpeg -c copy`.
 /// Not a yt-dlp replacement: no site extractors, no DRM (HLS AES-128 only, decrypted by openssl; no live DASH), no signature solving. `dl` falls back to yt-dlp.
-/// usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H "Name: value"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE] [--limit-rate RATE] [--audio AUDIO_URL] [--no-merge] [--keep-parts] [--merge-format mp4|mkv]
+/// Subtitles (`--write-subs`, `--embed-subs`), metadata (`--write-info-json`, `--embed-metadata`) and a generic page extractor (JSON-LD, og:video, <video>) are built in.
+/// usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H "Name: value"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE] [--limit-rate RATE] [--audio AUDIO_URL] [--no-merge] [--keep-parts] [--merge-format mp4|mkv] [--write-subs] [--sub-langs LIST] [--embed-subs] [--write-info-json] [--embed-metadata]
 namespace blood_dl
 
 const MAX_BYTES: u64 = 1_073_741_824
 const CHUNK: u64 = 10_485_760
-const USAGE: str = "usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H \"Name: value\"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE] [--limit-rate RATE] [--audio AUDIO_URL] [--no-merge] [--keep-parts] [--merge-format mp4|mkv] [--version]   (http:// or https://)"
+const USAGE: str = "usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H \"Name: value\"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE] [--limit-rate RATE] [--audio AUDIO_URL] [--no-merge] [--keep-parts] [--merge-format mp4|mkv] [--write-subs] [--sub-langs LIST] [--embed-subs] [--write-info-json] [--embed-metadata] [--version]   (http:// or https://; LIST is comma separated, `all` or patterns like en.*; default en.*,en)"
 const MAX_TOTAL: u64 = 8_589_934_592
 
 fn origin(base: str) -> str {
@@ -167,7 +168,7 @@ fn default_name(url: str, hls: bool) -> str {
     if name.is_empty() || !name.contains(".") { "video.mp4" } else { name }
 }
 
-const DEFAULT_UA: str = "Mozilla/5.0 (X11; Linux x86_64) bld-dl/0.3.0"
+const DEFAULT_UA: str = "Mozilla/5.0 (X11; Linux x86_64) bld-dl/0.4.0"
 
 /// One request header.
 pub struct Header { name: str, value: str }
@@ -1107,7 +1108,7 @@ pub fn iso_ms(s: str) -> u64 {
     total
 }
 
-/// One Representation: `node` and `set` are node indices (set is 0 without an AdaptationSet); `kind` is "video", "audio" or "".
+/// One Representation: `node` and `set` are node indices (set is 0 without an AdaptationSet); `kind` is "video", "audio", "text" or "".
 pub struct Rep { node: u64, set: u64, id: str, bw: u64, width: u64, height: u64, kind: str }
 
 fn own_or_set(nodes: Vec<XNode>, rep: u64, set: u64, name: str) -> str {
@@ -1121,7 +1122,7 @@ fn enclosing(nodes: Vec<XNode>, idx: u64, name: str) -> u64 {
     a
 }
 
-/// Every Representation of the manifest with its media kind (mimeType, then contentType, then size or codecs).
+/// Every Representation of the manifest with its media kind: video, audio, text (subtitles) or "" (mimeType, then contentType, then size or codecs).
 pub fn mpd_reps(nodes: Vec<XNode>) -> Vec<Rep> {
     let out: Vec<Rep> = []
     let i: u64 = 1
@@ -1137,6 +1138,8 @@ pub fn mpd_reps(nodes: Vec<XNode>) -> Vec<Rep> {
                 "video"
             } else if mime.starts_with("audio") || ctype == "audio" {
                 "audio"
+            } else if mime.starts_with("text") || mime.contains("ttml") || ctype == "text" {
+                "text"
             } else if !mime.is_empty() || !ctype.is_empty() {
                 ""
             } else if width > 0 || height > 0 {
@@ -1349,8 +1352,8 @@ pub fn rep_plan(nodes: Vec<XNode>, r: Rep, mpd_url: str, total_ms: u64) -> RepPl
     plan_err("${r.id} has no SegmentTemplate, SegmentList or BaseURL")
 }
 
-/// Merge options: `--no-merge`, `--keep-parts`, `--merge-format` (mp4 or mkv).
-pub struct MergeOpts { no_merge: bool, keep: bool, fmt: str }
+/// Merge options: `--no-merge`, `--keep-parts`, `--merge-format` (mp4 or mkv). `sink` collects what the download learns (output file, title, subtitle tracks, sizes) as `key<TAB>value` lines for the post steps.
+pub struct MergeOpts { no_merge: bool, keep: bool, fmt: str, sink: Vec<str> }
 
 /// Temp files of a two-track download, named after the output.
 fn video_part(name: str) -> str {
@@ -1394,7 +1397,7 @@ fn keep_tracks(name: str, vp: str, ap: str) -> (str, str) needs { std.sys.Fs } f
     (kv, ka)
 }
 
-/// Merge `vp` and `ap` into `name` with ffmpeg unless `--no-merge`. Exit 5 (files kept as `name.video` / `name.audio`) when ffmpeg is missing or fails.
+/// Merge `vp` and `ap` into `name` with ffmpeg unless `--no-merge`. Exit 6 (files kept as `name.video` / `name.audio`) when ffmpeg is missing or fails.
 fn finish_merge(name: str, vp: str, ap: str, m: MergeOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
     if m.no_merge {
         let (kv, ka) = keep_tracks(name, vp, ap)?
@@ -1406,7 +1409,7 @@ fn finish_merge(name: str, vp: str, ap: str, m: MergeOpts) -> u8 needs { std.sys
         rm_quiet(tmp)
         let (kv, ka) = keep_tracks(name, vp, ap)?
         std.sys.Stdio.eprintln("bld-dl: ffmpeg is missing or failed; the tracks are kept as ${kv} and ${ka} (merge: ffmpeg -i ${kv} -i ${ka} -c copy ${name})")
-        return 5
+        return 6
     }
     std.sys.Fs.rename(tmp, name)?
     if m.keep {
@@ -1508,14 +1511,14 @@ fn is_dash(url: str, ctype: str) -> bool {
 }
 
 /// One DASH Representation into the file `dest`: a single file through `download`, else its segments in order.
-fn dash_track(nodes: Vec<XNode>, r: Rep, url: str, total_ms: u64, dest: str, workers: u64, resume: bool, rate: u64, m: MergeOpts, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
+fn dash_track(nodes: Vec<XNode>, r: Rep, url: str, total_ms: u64, dest: str, workers: u64, resume: bool, rate: u64, mut m: MergeOpts, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
     let p = rep_plan(nodes, r, url, total_ms)
     if !p.err.is_empty() {
         std.sys.Stdio.eprintln("bld-dl: ${p.err}")
         return 3
     }
     if p.single {
-        return download(p.urls[0].clone(), dest, 1, workers, resume, rate, m, o)?
+        return download(p.urls[0].clone(), dest, 1, workers, resume, rate, mut m, o)?
     }
     let segs: Vec<Seg> = []
     let khex: Vec<str> = []
@@ -1523,11 +1526,13 @@ fn dash_track(nodes: Vec<XNode>, r: Rep, url: str, total_ms: u64, dest: str, wor
         segs.push(Seg { url: u.clone(), key: "", iv: "" })
         khex.push("")
     }
-    write_segments(segs, khex, dest, workers, resume, rate, o)?
+    let rc = write_segments(segs, khex, dest, workers, resume, rate, o)?
+    if rc == 0 { rec(mut m, "out", dest) }
+    rc
 }
 
 /// Static, unencrypted DASH: best video and best audio Representation, downloaded and merged (one track alone is written as it is).
-fn download_dash(text: str, url: str, out: str, workers: u64, resume: bool, rate: u64, m: MergeOpts, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
+fn download_dash(text: str, url: str, out: str, workers: u64, resume: bool, rate: u64, mut m: MergeOpts, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
     let nodes = xml_nodes(text)
     if first_kid(nodes, 0, "MPD") == 0 {
         std.sys.Stdio.eprintln("bld-dl: not a DASH manifest")
@@ -1549,6 +1554,16 @@ fn download_dash(text: str, url: str, out: str, workers: u64, resume: bool, rate
         return 4
     }
     let total_ms = mpd_total_ms(nodes)
+    if total_ms > 0 { rec_first(mut m, "duration_ms", "${total_ms}") }
+    if iv.is_some() {
+        let vr = reps[iv.unwrap_or(0)].clone()
+        if vr.width > 0 { rec_first(mut m, "width", "${vr.width}") }
+        if vr.height > 0 { rec_first(mut m, "height", "${vr.height}") }
+        if vr.bw > 0 { rec_first(mut m, "bw", "${vr.bw}") }
+    }
+    for t in dash_text_tracks(nodes, reps, url, total_ms) {
+        rec_track(mut m, t.lang, t.ext, t.urls)
+    }
     if iv.is_some() && ia.is_some() {
         let v = reps[iv.unwrap_or(0)].clone()
         let a = reps[ia.unwrap_or(0)].clone()
@@ -1556,34 +1571,38 @@ fn download_dash(text: str, url: str, out: str, workers: u64, resume: bool, rate
         let name = if out.is_empty() { merge_name(url, m.fmt) } else { out.clone() }
         let vp = video_part(name)
         let ap = audio_part(name)
-        let rc = dash_track(nodes, v, url, total_ms, vp, workers, resume, rate, m, o)?
+        let rc = dash_track(nodes, v, url, total_ms, vp, workers, resume, rate, mut m, o)?
         if rc != 0 { return rc }
-        let rc2 = dash_track(nodes, a, url, total_ms, ap, workers, resume, rate, m, o)?
+        let rc2 = dash_track(nodes, a, url, total_ms, ap, workers, resume, rate, mut m, o)?
         if rc2 != 0 { return rc2 }
-        return finish_merge(name, vp, ap, m)?
+        let rc3 = finish_merge(name, vp, ap, m)?
+        rec(mut m, "out", if rc3 == 0 && !m.no_merge { name } else { "" })
+        return rc3
     }
     if iv.is_some() {
         let v = reps[iv.unwrap_or(0)].clone()
-        return dash_track(nodes, v, url, total_ms, if out.is_empty() { merge_name(url, m.fmt) } else { out.clone() }, workers, resume, rate, m, o)?
+        return dash_track(nodes, v, url, total_ms, if out.is_empty() { merge_name(url, m.fmt) } else { out.clone() }, workers, resume, rate, mut m, o)?
     }
     let a = reps[ia.unwrap_or(0)].clone()
-    dash_track(nodes, a, url, total_ms, if out.is_empty() { merge_name(url, "m4a") } else { out.clone() }, workers, resume, rate, m, o)?
+    dash_track(nodes, a, url, total_ms, if out.is_empty() { merge_name(url, "m4a") } else { out.clone() }, workers, resume, rate, mut m, o)?
 }
 
 /// Two separate files (video, audio) into `name`: each goes to its own temp file, then ffmpeg merges them.
-fn download_pair(vurl: str, aurl: str, name: str, workers: u64, resume: bool, rate: u64, m: MergeOpts, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
+fn download_pair(vurl: str, aurl: str, name: str, workers: u64, resume: bool, rate: u64, mut m: MergeOpts, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
     let vp = video_part(name)
     let ap = audio_part(name)
     std.sys.Stdio.eprintln("bld-dl: video ${vurl}")
-    let rc = download(vurl, vp, 1, workers, resume, rate, m, o)?
+    let rc = download(vurl, vp, 1, workers, resume, rate, mut m, o)?
     if rc != 0 { return rc }
     std.sys.Stdio.eprintln("bld-dl: audio ${aurl}")
-    let rc2 = download(aurl, ap, 1, workers, resume, rate, m, o)?
+    let rc2 = download(aurl, ap, 1, workers, resume, rate, mut m, o)?
     if rc2 != 0 { return rc2 }
-    finish_merge(name, vp, ap, m)?
+    let rc3 = finish_merge(name, vp, ap, m)?
+    rec(mut m, "out", if rc3 == 0 && !m.no_merge { name } else { "" })
+    rc3
 }
 
-fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, rate: u64, m: MergeOpts, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
+fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, rate: u64, mut m: MergeOpts, o: Opts) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
     let t0 = std.sys.Clock.now()
     let r = first_fetch(url, o)?
     let tries: u64 = 1
@@ -1598,21 +1617,38 @@ fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, rate: u6
         return 1
     }
     let ctype = r.header("content-type") ?? ""
+    let is_page = !is_hls(url, ctype) && !is_dash(url, ctype) && !is_media_type(url, ctype)
+    if !is_page {
+        rec_first(mut m, "final_url", url)
+        rec_first(mut m, "ctype", ctype)
+    }
     if is_hls(url, ctype) {
         let text = r.text()?
         let variant = best_variant(text, url)
         if !variant.is_empty() {
+            let vi = best_variant_info(text)
+            if vi.width > 0 { rec_first(mut m, "width", "${vi.width}") }
+            if vi.height > 0 { rec_first(mut m, "height", "${vi.height}") }
+            if vi.bw > 0 { rec_first(mut m, "bw", "${vi.bw}") }
+            for s in hls_subs(text, url) {
+                rec_track(mut m, s.lang, "m3u8", [s.url.clone()])
+            }
             let aurl = audio_rendition(text, url, best_variant_group(text))
             if aurl.is_empty() {
-                return download(variant, out, depth, workers, resume, rate, m, o)?
+                return download(variant, out, depth, workers, resume, rate, mut m, o)?
             }
             let mname = if out.is_empty() { merge_name(url, m.fmt) } else { out.clone() }
-            return download_pair(variant, aurl, mname, workers, resume, rate, m, o)?
+            return download_pair(variant, aurl, mname, workers, resume, rate, mut m, o)?
         }
-        return hls_media(text, url, if out.is_empty() { default_name(url, true) } else { out.clone() }, workers, resume, rate, o)?
+        let hname = if out.is_empty() { default_name(url, true) } else { out.clone() }
+        let dms = extinf_ms(text)
+        if dms > 0 { rec_first(mut m, "duration_ms", "${dms}") }
+        let hrc = hls_media(text, url, hname, workers, resume, rate, o)?
+        if hrc == 0 { rec(mut m, "out", hname) }
+        return hrc
     }
     if is_dash(url, ctype) {
-        return download_dash(r.text()?, url, out, workers, resume, rate, m, o)?
+        return download_dash(r.text()?, url, out, workers, resume, rate, mut m, o)?
     }
     if is_media_type(url, ctype) {
         let name = if out.is_empty() { default_name(url, false) } else { out.clone() }
@@ -1621,6 +1657,7 @@ fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, rate: u6
             let extra = small_file(url, name, r.bytes(), if r.status == 206 { total } else { 0 }, resume, o)?
             throttle(r.bytes().len() + extra, rate, t0)
             std.sys.Stdio.eprintln("bld-dl: wrote ${name} (${r.bytes().len()} bytes)")
+            rec(mut m, "out", name)
             return 0
         }
         if total > MAX_TOTAL {
@@ -1665,19 +1702,1145 @@ fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, rate: u6
         std.sys.Fs.rename(part, name)?
         std.sys.Fs.remove(state)?
         std.sys.Stdio.eprintln("bld-dl: wrote ${name} (${total} bytes)")
+        rec(mut m, "out", name)
         return 0
     }
     if depth >= 1 {
         std.sys.Stdio.eprintln("bld-dl: no media at ${url}")
         return 3
     }
-    let found = find_media(r.text()?)
-    if found.is_empty() {
+    let page = extract_page(r.text()?, url)
+    if page.media.is_empty() {
         std.sys.Stdio.eprintln("bld-dl: no media URL found in page (try yt-dlp)")
         return 3
     }
-    std.sys.Stdio.eprintln("bld-dl: found ${found.len()} media URL(s); using ${found[0]}")
-    download(found[0].clone(), out, depth + 1, workers, resume, rate, m, o)?
+    std.sys.Stdio.eprintln("bld-dl: found ${page.media.len()} media URL(s); using ${page.media[0].url} (${page.media[0].src})")
+    if !page.title.is_empty() { rec(mut m, "title", page.title) }
+    for t in page.subs {
+        rec_track(mut m, t.lang, sub_ext_of(t.url), [t.url.clone()])
+    }
+    // the first candidate that is media wins; one that turns out to be a page (an embed URL) hands over to the next
+    let k: u64 = 0
+    let rc: u8 = 3
+    while k < page.media.len() && rc == 3 {
+        rc = download(page.media[k].url.clone(), out, depth + 1, workers, resume, rate, mut m, o)?
+        k += 1
+    }
+    rc
+}
+
+// ---------------------------------------------------------------- 0.4.0: page extractor, subtitles, metadata
+
+const ASCII_PRINTABLE: str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+/// UTF-8 text of one code point; "" for NUL, control characters, surrogates and anything above U+10FFFF.
+fn code_point_str(cp: u64) -> str {
+    if cp < 32 || (cp >= 127 && cp < 160 && cp != 160) || cp > 1_114_111 || (cp >= 55_296 && cp <= 57_343) { return "" }
+    let v: Vec<u8> = []
+    if cp < 128 {
+        v.push(cp.to_u8())
+    } else if cp < 2048 {
+        v.push((192 + cp / 64).to_u8())
+        v.push((128 + cp % 64).to_u8())
+    } else if cp < 65_536 {
+        v.push((224 + cp / 4096).to_u8())
+        v.push((128 + (cp / 64) % 64).to_u8())
+        v.push((128 + cp % 64).to_u8())
+    } else {
+        v.push((240 + cp / 262_144).to_u8())
+        v.push((128 + (cp / 4096) % 64).to_u8())
+        v.push((128 + (cp / 64) % 64).to_u8())
+        v.push((128 + cp % 64).to_u8())
+    }
+    try { std.text.from_utf8_slice(v.view_of())?.clone() } catch { std.Malformed { .. } => "" }
+}
+
+/// Unsigned number in base 10 or 16 (at most 8 digits); None for anything else.
+fn parse_radix(s: str, radix: u64) -> Option<u64> {
+    if s.is_empty() || s.len() > 8 { return .None }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= 48 && b <= 57 {
+            (b - 48).to_u64()
+        } else if radix == 16 && b >= 97 && b <= 102 {
+            (b - 87).to_u64()
+        } else if radix == 16 && b >= 65 && b <= 70 {
+            (b - 55).to_u64()
+        } else {
+            99
+        }
+        if d >= radix { return .None }
+        n = n * radix + d
+        i += 1
+    }
+    .Some(n)
+}
+
+/// Text for the entity name between `&` and `;`, "" when it is not one we know.
+fn entity_value(name: str) -> str {
+    if name == "amp" { return "&" }
+    if name == "lt" { return "<" }
+    if name == "gt" { return ">" }
+    if name == "quot" { return "\"" }
+    if name == "apos" { return "'" }
+    if name == "nbsp" { return " " }
+    if name.starts_with("#x") || name.starts_with("#X") {
+        let v = parse_radix(name[2..name.len()].clone(), 16)
+        return if v.is_some() { code_point_str(v.unwrap_or(0)) } else { "" }
+    }
+    if name.starts_with("#") {
+        let v = parse_radix(name[1..name.len()].clone(), 10)
+        return if v.is_some() { code_point_str(v.unwrap_or(0)) } else { "" }
+    }
+    ""
+}
+
+/// HTML character references decoded once (`&amp;lt;` is `&lt;`): the five basic names, `&nbsp;`, and `&#NN;` / `&#xHH;`. Unknown ones stay as written. Text is copied in whole runs, so UTF-8 is never cut.
+pub fn html_decode(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) != 38 {
+            let e = s.find_from("&", i) ?? n
+            out = "${out}${s[i..e].clone()}"
+            i = e
+        } else {
+            let semi = s.find_from(";", i) ?? n
+            let dec = if semi < n && semi - i <= 10 { entity_value(s[i + 1..semi].clone()) } else { "" }
+            if dec.is_empty() {
+                out = "${out}&"
+                i += 1
+            } else {
+                out = "${out}${dec}"
+                i = semi + 1
+            }
+        }
+    }
+    out
+}
+
+/// Index of the `>` that closes the tag whose attributes start at `s` (quotes may hold a `>`); `t.len()` when there is none.
+fn tag_close(t: str, s: u64) -> u64 {
+    let n = t.len()
+    let k = s
+    let quote: u8 = 0
+    while k < n && (quote != 0 || t.byte(k) != 62) {
+        let b = t.byte(k)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == 34 || b == 39 {
+            quote = b
+        }
+        k += 1
+    }
+    k
+}
+
+/// Attribute text (everything between the tag name and `>`) of every `<name ...>` in `html`, in order; the tag name matches in any case.
+pub fn html_tags(html: str, name: str) -> Vec<str> {
+    let low = lower(html)
+    let pat = "<${lower(name)}"
+    let out: Vec<str> = []
+    let n = html.len()
+    let pos: u64 = 0
+    while pos < n {
+        let at = low.find_from(pat, pos) ?? n
+        if at >= n {
+            pos = n
+        } else {
+            let s = at + pat.len()
+            let c: u8 = if s < n { low.byte(s) } else { 62 }
+            if is_ws(c) || c == 62 || c == 47 {
+                let k = tag_close(low, s)
+                out.push(html[s..k].clone())
+                pos = k + 1
+            } else {
+                pos = s
+            }
+        }
+    }
+    out
+}
+
+/// Value of attribute `name` (any case) from a tag's attribute text: quoted with `"` or `'`, or bare; character references decoded. "" when absent.
+pub fn hattr(attrs: str, name: str) -> str {
+    let want = lower(name)
+    let n = attrs.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (is_ws(attrs.byte(i)) || attrs.byte(i) == 47) { i += 1 }
+        let s = i
+        while i < n && attrs.byte(i) != 61 && !is_ws(attrs.byte(i)) && attrs.byte(i) != 47 { i += 1 }
+        let key = lower(attrs[s..i].clone())
+        while i < n && is_ws(attrs.byte(i)) { i += 1 }
+        if i < n && attrs.byte(i) == 61 {
+            i += 1
+            while i < n && is_ws(attrs.byte(i)) { i += 1 }
+            let vs = i
+            let ve = i
+            if i < n && (attrs.byte(i) == 34 || attrs.byte(i) == 39) {
+                let q = attrs.byte(i)
+                vs = i + 1
+                i = vs
+                while i < n && attrs.byte(i) != q { i += 1 }
+                ve = i
+                i += 1
+            } else {
+                while i < n && !is_ws(attrs.byte(i)) { i += 1 }
+                ve = i
+            }
+            if key == want { return html_decode(attrs[vs..ve].clone()) }
+        }
+    }
+    ""
+}
+
+/// Bodies of the `<script type="application/ld+json">` elements of a page.
+fn ld_scripts(html: str) -> Vec<str> {
+    let low = lower(html)
+    let out: Vec<str> = []
+    let n = html.len()
+    let pos: u64 = 0
+    while pos < n {
+        let at = low.find_from("<script", pos) ?? n
+        if at >= n {
+            pos = n
+        } else {
+            let s = at + 7
+            let c: u8 = if s < n { low.byte(s) } else { 62 }
+            if is_ws(c) || c == 62 {
+                let close = tag_close(low, s)
+                let e = low.find_from("</script", close) ?? n
+                if close < n && lower(hattr(html[s..close].clone(), "type")).contains("ld+json") {
+                    out.push(html[close + 1..e].clone())
+                }
+                pos = e
+            } else {
+                pos = s
+            }
+        }
+    }
+    out
+}
+
+/// One string in a JSON text. `obj` numbers the enclosing object (1, 2, ... in order of opening; 0 outside objects), `key` is the member name (for an array item, the name of the array).
+pub struct JStr { obj: u64, key: str, val: str }
+
+fn hex4(t: str, at: u64) -> Option<u64> {
+    if at + 4 > t.len() { return .None }
+    parse_radix(t[at..at + 4].clone(), 16)
+}
+
+/// Every string value of a JSON text (one or more top-level values, objects and arrays nested as deep as they go), with its key and object number.
+/// Tolerant: it never fails, it reads what it can. Escapes are decoded (`\/`, `\"`, `\\`, `\n`, `\uXXXX` with surrogate pairs).
+pub fn json_strings(t: str) -> Vec<JStr> {
+    let out: Vec<JStr> = []
+    let kinds: Vec<u8> = []
+    let ids: Vec<u64> = []
+    let keys: Vec<str> = []
+    let next_id: u64 = 0
+    let n = t.len()
+    let i: u64 = 0
+    while i < n {
+        let c = t.byte(i)
+        if c == 123 {
+            next_id += 1
+            kinds.push(123)
+            ids.push(next_id)
+            keys.push("")
+            i += 1
+        } else if c == 91 {
+            let top = kinds.len()
+            kinds.push(91)
+            ids.push(if top > 0 { ids[top - 1] } else { 0 })
+            keys.push(if top > 0 { keys[top - 1].clone() } else { "" })
+            i += 1
+        } else if c == 125 || c == 93 {
+            if kinds.len() > 0 {
+                kinds.truncate(kinds.len() - 1)
+                ids.truncate(ids.len() - 1)
+                keys.truncate(keys.len() - 1)
+            }
+            i += 1
+        } else if c == 34 {
+            let j = i + 1
+            let run = j
+            let val = ""
+            while j < n && t.byte(j) != 34 {
+                if t.byte(j) == 92 && j + 1 < n {
+                    val = "${val}${t[run..j].clone()}"
+                    let e = t.byte(j + 1)
+                    if e == 110 {
+                        val = "${val}\n"
+                        j += 2
+                        run = j
+                    } else if e == 116 {
+                        val = "${val}\t"
+                        j += 2
+                        run = j
+                    } else if e == 114 {
+                        val = "${val}\r"
+                        j += 2
+                        run = j
+                    } else if e == 98 || e == 102 {
+                        j += 2
+                        run = j
+                    } else if e == 117 && hex4(t, j + 2).is_some() {
+                        let cp = hex4(t, j + 2).unwrap_or(0)
+                        j += 6
+                        if cp >= 55_296 && cp <= 56_319 && j + 1 < n && t.byte(j) == 92 && t.byte(j + 1) == 117 && hex4(t, j + 2).is_some() {
+                            let lo = hex4(t, j + 2).unwrap_or(0)
+                            if lo >= 56_320 && lo <= 57_343 {
+                                cp = 65_536 + (cp - 55_296) * 1024 + (lo - 56_320)
+                                j += 6
+                            }
+                        }
+                        val = "${val}${code_point_str(cp)}"
+                        run = j
+                    } else {
+                        // `\"`, `\\`, `\/` and unknown escapes: drop the backslash, the next byte is copied with the run
+                        j += 1
+                        run = j
+                        j += 1
+                    }
+                } else {
+                    j += 1
+                }
+            }
+            val = "${val}${t[run..std.num.min(j, n)].clone()}"
+            i = j + 1
+            let k = i
+            while k < n && is_ws(t.byte(k)) { k += 1 }
+            let top = kinds.len()
+            if k < n && t.byte(k) == 58 {
+                if top > 0 && kinds[top - 1] == 123 {
+                    keys.truncate(top - 1)
+                    keys.push(val)
+                }
+            } else if top > 0 {
+                out.push(JStr { obj: ids[top - 1], key: keys[top - 1].clone(), val: val })
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+fn has_u64(v: Vec<u64>, x: u64) -> bool {
+    let found = false
+    for e in v {
+        if e == x { found = true }
+    }
+    found
+}
+
+fn is_video_type(t: str) -> bool {
+    t == "VideoObject" || t.ends_with(":VideoObject") || t.ends_with("/VideoObject")
+}
+
+/// One media URL and where on the page it came from.
+pub struct Found { url: str, src: str }
+
+/// One subtitle track of a page.
+pub struct Track { url: str, lang: str }
+
+/// What a page offers: media URLs in priority order, subtitle tracks, and a title ("" when it has none).
+pub struct Page { media: Vec<Found>, subs: Vec<Track>, title: str }
+
+/// True when `raw` starts with a URL scheme other than http(s) (`data:`, `blob:`, `javascript:` ...).
+fn other_scheme(raw: str) -> bool {
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (i > 0 && ((b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46))
+        if b == 58 && i > 0 {
+            let l = lower(raw[0..i].clone())
+            return l != "http" && l != "https"
+        }
+        if !ok { return false }
+        i += 1
+    }
+    false
+}
+
+fn found_has(v: Vec<Found>, url: str) -> bool {
+    let found = false
+    for f in v {
+        if f.url == url { found = true }
+    }
+    found
+}
+
+fn add_found(mut out: Vec<Found>, base: str, raw: str, src: str) {
+    let r = raw.trim()
+    if r.is_empty() || other_scheme(r) { return }
+    let u = resolve(base, r)
+    if !found_has(out, u) {
+        out.push(Found { url: u.clone(), src: src.clone() })
+    }
+}
+
+/// Words of `s` joined by single spaces.
+fn squash_ws(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ws(s.byte(i)) { i += 1 }
+        let a = i
+        while i < n && !is_ws(s.byte(i)) { i += 1 }
+        if i > a { out = if out.is_empty() { s[a..i].clone() } else { "${out} ${s[a..i].clone()}" } }
+    }
+    out
+}
+
+/// `(key, content)` of the `<meta>` tags: the key is `property`, else `name`, else `itemprop`, in lower case.
+struct Kv { k: str, v: str }
+
+fn meta_pairs(html: str) -> Vec<Kv> {
+    let out: Vec<Kv> = []
+    for a in html_tags(html, "meta") {
+        let k = lower(hattr(a, "property"))
+        if k.is_empty() { k = lower(hattr(a, "name")) }
+        if k.is_empty() { k = lower(hattr(a, "itemprop")) }
+        if !k.is_empty() { out.push(Kv { k: k, v: hattr(a, "content") }) }
+    }
+    out
+}
+
+/// Text of the first `<title>` element, references decoded and white space squashed; "" when there is none.
+fn page_title(html: str) -> str {
+    let low = lower(html)
+    let at = low.find("<title") ?? low.len()
+    if at >= low.len() { return "" }
+    let close = tag_close(low, at + 6)
+    if close >= low.len() { return "" }
+    let e = low.find_from("</title", close) ?? low.len()
+    squash_ws(html_decode(html[close + 1..e].clone()))
+}
+
+/// Media, subtitle tracks and title of an HTML page, in this order of preference: JSON-LD `VideoObject.contentUrl`, then `embedUrl`,
+/// `og:video:secure_url`, `og:video`, `og:video:url`, `twitter:player:stream`, `<video src>`, `<source src>`, and last the plain scan for media URLs.
+/// Tracks are `<track kind="subtitles|captions">` (no kind counts as subtitles). The title is og:title, else the JSON-LD name, else `<title>`.
+/// Relative URLs are resolved against `base`; `data:` and `blob:` URLs are ignored.
+pub fn extract_page(html: str, base: str) -> Page {
+    let media: Vec<Found> = []
+    let embeds: Vec<str> = []
+    let ld_name = ""
+    for sc in ld_scripts(html) {
+        let ms = json_strings(sc)
+        let vids: Vec<u64> = []
+        for m in ms {
+            if m.key == "@type" && m.obj > 0 && is_video_type(m.val) && !has_u64(vids, m.obj) { vids.push(m.obj) }
+        }
+        for m in ms {
+            if has_u64(vids, m.obj) {
+                if m.key == "contentUrl" {
+                    add_found(mut media, base, m.val, "json-ld contentUrl")
+                } else if m.key == "embedUrl" {
+                    embeds.push(m.val.clone())
+                } else if m.key == "name" && ld_name.is_empty() {
+                    ld_name = m.val.trim().clone()
+                }
+            }
+        }
+    }
+    for e in embeds {
+        add_found(mut media, base, e, "json-ld embedUrl")
+    }
+    let metas = meta_pairs(html)
+    let order: Vec<str> = ["og:video:secure_url", "og:video", "og:video:url", "twitter:player:stream"]
+    for key in order {
+        for kv in metas {
+            if kv.k == key { add_found(mut media, base, kv.v, key) }
+        }
+    }
+    for a in html_tags(html, "video") {
+        add_found(mut media, base, hattr(a, "src"), "video src")
+    }
+    for a in html_tags(html, "source") {
+        add_found(mut media, base, hattr(a, "src"), "source src")
+    }
+    for u in find_media(html) {
+        add_found(mut media, base, u, "page scan")
+    }
+    let subs: Vec<Track> = []
+    for a in html_tags(html, "track") {
+        let kind = lower(hattr(a, "kind"))
+        let src = hattr(a, "src").trim().clone()
+        if (kind.is_empty() || kind == "subtitles" || kind == "captions") && !src.is_empty() && !other_scheme(src) {
+            let lang = hattr(a, "srclang").trim().clone()
+            if lang.is_empty() { lang = hattr(a, "label").trim().clone() }
+            let u = resolve(base, src)
+            let dup = false
+            for t in subs {
+                if t.url == u { dup = true }
+            }
+            if !dup { subs.push(Track { url: u, lang: if lang.is_empty() { "und" } else { lang } }) }
+        }
+    }
+    let title = ""
+    for kv in metas {
+        if title.is_empty() && kv.k == "og:title" { title = kv.v.trim().clone() }
+    }
+    if title.is_empty() { title = ld_name.clone() }
+    if title.is_empty() { title = page_title(html) }
+    Page { media: media, subs: subs, title: title }
+}
+
+/// `s` as the inside of a JSON string: `"` `\` and control characters escaped (`\n`, `\r`, `\t`, else `\u00XX`); everything else, UTF-8 included, is copied as it is.
+pub fn json_escape(s: str) -> str {
+    let out = ""
+    let run: u64 = 0
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 34 || b == 92 || b < 32 {
+            out = "${out}${s[run..i].clone()}"
+            if b == 34 {
+                out = "${out}\\\""
+            } else if b == 92 {
+                out = "${out}\\\\"
+            } else if b == 10 {
+                out = "${out}\\n"
+            } else if b == 13 {
+                out = "${out}\\r"
+            } else if b == 9 {
+                out = "${out}\\t"
+            } else {
+                let h = hex_u64(b.to_u64())
+                out = "${out}\\u00${if h.len() < 2 { "0${h}" } else { h }}"
+            }
+            run = i + 1
+        }
+        i += 1
+    }
+    "${out}${s[run..n].clone()}"
+}
+
+/// Milliseconds as seconds with three decimals (`12345` is `12.345`).
+pub fn secs_json(ms: u64) -> str {
+    let f = ms % 1000
+    let fs = if f < 10 { "00${f}" } else if f < 100 { "0${f}" } else { "${f}" }
+    "${ms / 1000}.${fs}"
+}
+
+/// JSON object of the request headers, without anything that carries a credential (Cookie, Authorization, Proxy-Authorization).
+pub fn json_headers(hs: Vec<Header>) -> str {
+    let out = ""
+    for h in hs {
+        let ln = lower(h.name)
+        if ln != "cookie" && ln != "set-cookie" && ln != "authorization" && ln != "proxy-authorization" {
+            let item = "\"${json_escape(h.name)}\": \"${json_escape(h.value)}\""
+            out = if out.is_empty() { item } else { "${out}, ${item}" }
+        }
+    }
+    "{${out}}"
+}
+
+fn norm_lang(s: str) -> str {
+    lower(s.trim()).replace("_", "-")
+}
+
+/// Does subtitle language `lang` match the comma list `spec`? `all` matches everything, `en.*` (or `en*`) is a prefix, anything else is the whole language; case and `_`/`-` do not matter.
+pub fn sub_lang_match(lang: str, spec: str) -> bool {
+    let l = norm_lang(lang)
+    for raw in spec.split(",") {
+        let p = norm_lang(raw)
+        if p == "all" { return true }
+        if p.ends_with(".*") {
+            if l.starts_with(p[0..p.len() - 2].clone()) { return true }
+        } else if p.ends_with("*") {
+            if l.starts_with(p[0..p.len() - 1].clone()) { return true }
+        } else if !p.is_empty() && l == p {
+            return true
+        }
+    }
+    false
+}
+
+/// Language for a file name: letters, digits, `-` and `_` stay, everything else becomes `_`; "und" when empty.
+fn safe_lang(l: str) -> str {
+    let t = l.trim()
+    if t.is_empty() { return "und" }
+    let out = ""
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95 {
+            out = "${out}${t[i..i + 1].clone()}"
+        } else {
+            out = "${out}_"
+        }
+        i += 1
+    }
+    out
+}
+
+/// `name` without its extension (the part after the last `.` of the last path component).
+fn base_of(name: str) -> str {
+    let i: u64 = name.len()
+    let dot: u64 = name.len()
+    let found = false
+    while i > 0 && !found {
+        i -= 1
+        let b = name.byte(i)
+        if b == 47 {
+            found = true
+        } else if b == 46 && dot == name.len() {
+            dot = i
+        }
+    }
+    let start: u64 = if found { i + 1 } else { 0 }
+    if dot < name.len() && dot > start { name[0..dot].clone() } else { name.clone() }
+}
+
+/// `<base>.<lang>.<ext>` next to the media file `name`.
+pub fn sub_file(name: str, lang: str, ext: str) -> str {
+    "${base_of(name)}.${safe_lang(lang)}.${ext}"
+}
+
+/// Subtitle extension from a URL: vtt (also the default), srt, ttml (ttml, xml, dfxp).
+pub fn sub_ext_of(url: str) -> str {
+    let q = url.find("?") ?? url.len()
+    let h = url.find("#") ?? url.len()
+    let e = std.num.min(q, h)
+    let d = dir_of(url)
+    if d.len() > e { return "vtt" }
+    let name = url[d.len()..e].clone()
+    let i: u64 = name.len()
+    let dot: u64 = name.len()
+    while i > 0 && dot == name.len() {
+        i -= 1
+        if name.byte(i) == 46 { dot = i }
+    }
+    if dot >= name.len() { return "vtt" }
+    let x = lower(name[dot + 1..name.len()].clone())
+    if x == "srt" { "srt" } else if x == "ttml" || x == "xml" || x == "dfxp" { "ttml" } else { "vtt" }
+}
+
+/// `parts` joined with `sep` between them.
+fn join_str(parts: Vec<str>, sep: str) -> str {
+    let out = ""
+    let first = true
+    for p in parts {
+        out = if first { p.clone() } else { "${out}${sep}${p}" }
+        first = false
+    }
+    out
+}
+
+fn strip_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 { s[3..s.len()].clone() } else { s.clone() }
+}
+
+/// One WebVTT file from its segments: the first segment whole (a BOM dropped), later ones without their `WEBVTT` header block
+/// (the `WEBVTT` line and the header lines up to the first blank line) and without `X-TIMESTAMP-MAP` lines, so one header is left.
+/// Cue blocks are separated by one blank line and line endings become `\n`.
+pub fn join_vtt(parts: Vec<str>) -> str {
+    let blocks: Vec<str> = []
+    let idx: u64 = 0
+    for p in parts {
+        let lines: Vec<str> = []
+        for l in strip_bom(p).lines() {
+            lines.push(l.trim_end().clone())
+        }
+        let at: u64 = 0
+        if idx > 0 && lines.len() > 0 && lines[0].starts_with("WEBVTT") {
+            while at < lines.len() && !lines[at].is_empty() { at += 1 }
+        }
+        let cur: Vec<str> = []
+        while at < lines.len() {
+            let l = lines[at].clone()
+            if l.is_empty() {
+                if cur.len() > 0 {
+                    blocks.push(join_str(cur, "\n"))
+                    cur = []
+                }
+            } else if !(idx > 0 && l.starts_with("X-TIMESTAMP-MAP")) {
+                cur.push(l)
+            }
+            at += 1
+        }
+        if cur.len() > 0 { blocks.push(join_str(cur, "\n")) }
+        idx += 1
+    }
+    if blocks.is_empty() { return "WEBVTT\n" }
+    "${join_str(blocks, "\n\n")}\n"
+}
+
+// ---- HLS: subtitle renditions, chosen variant, duration
+
+/// The variant `best_variant` would pick, described: bandwidth, size, and the SUBTITLES / AUDIO group names.
+pub struct VarInfo { bw: u64, width: u64, height: u64, subs: str, audio: str }
+
+pub fn best_variant_info(text: str) -> VarInfo {
+    let best = VarInfo { bw: 0, width: 0, height: 0, subs: "", audio: "" }
+    let seen = false
+    let want = false
+    let cur = VarInfo { bw: 0, width: 0, height: 0, subs: "", audio: "" }
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("#EXT-X-STREAM-INF") {
+            want = true
+            let res = attr(line, "RESOLUTION")
+            let x = res.find("x") ?? res.len()
+            cur = VarInfo { bw: digits_after(line, "BANDWIDTH="), width: if x < res.len() { res[0..x].parse_u64() ?? 0 } else { 0 }, height: if x < res.len() { res[x + 1..res.len()].parse_u64() ?? 0 } else { 0 }, subs: attr(line, "SUBTITLES"), audio: attr(line, "AUDIO") }
+        } else if want && !line.is_empty() && !line.starts_with("#") {
+            if !seen || cur.bw > best.bw {
+                best = VarInfo { bw: cur.bw, width: cur.width, height: cur.height, subs: cur.subs.clone(), audio: cur.audio.clone() }
+                seen = true
+            }
+            want = false
+        }
+    }
+    best
+}
+
+/// A subtitle rendition of a master playlist.
+pub struct HlsSub { lang: str, url: str }
+
+/// `TYPE=SUBTITLES` renditions that have a URI: those of the best variant's SUBTITLES group, or all of them when the variant names no group.
+/// The language is LANGUAGE, else NAME in lower case, else "und".
+pub fn hls_subs(master: str, base: str) -> Vec<HlsSub> {
+    let group = best_variant_info(master).subs
+    let out: Vec<HlsSub> = []
+    for raw in master.lines() {
+        let line = raw.trim()
+        if line.starts_with("#EXT-X-MEDIA:") && attr(line, "TYPE") == "SUBTITLES" {
+            let u = attr(line, "URI")
+            if !u.is_empty() && (group.is_empty() || attr(line, "GROUP-ID") == group) {
+                let lang = attr(line, "LANGUAGE")
+                if lang.is_empty() { lang = lower(attr(line, "NAME")) }
+                out.push(HlsSub { lang: if lang.is_empty() { "und" } else { lang }, url: resolve(base, u) })
+            }
+        }
+    }
+    out
+}
+
+fn extinf_line_ms(v: str) -> u64 {
+    let n: u64 = 0
+    let frac: u64 = 0
+    let fd: u64 = 0
+    let dot = false
+    let i: u64 = 0
+    while i < v.len() {
+        let b = v.byte(i)
+        if b >= 48 && b <= 57 {
+            if dot {
+                if fd < 3 {
+                    frac = frac * 10 + (b - 48).to_u64()
+                    fd += 1
+                }
+            } else {
+                n = n * 10 + (b - 48).to_u64()
+            }
+        } else if b == 46 && !dot {
+            dot = true
+        } else {
+            i = v.len()
+        }
+        i += 1
+    }
+    while fd < 3 {
+        frac = frac * 10
+        fd += 1
+    }
+    n * 1000 + frac
+}
+
+/// Total of the `#EXTINF` durations of a media playlist in ms (0 when there are none).
+pub fn extinf_ms(text: str) -> u64 {
+    let total: u64 = 0
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("#EXTINF:") { total += extinf_line_ms(line[8..line.len()].clone()) }
+    }
+    total
+}
+
+// ---- DASH: text tracks
+
+/// A DASH subtitle track: language, file extension, and the URLs to fetch in order (one file, or its segments).
+pub struct TextTrack { lang: str, ext: str, urls: Vec<str> }
+
+/// One track per text AdaptationSet (its first Representation that has a usable plan).
+pub fn dash_text_tracks(nodes: Vec<XNode>, reps: Vec<Rep>, mpd_url: str, total_ms: u64) -> Vec<TextTrack> {
+    let out: Vec<TextTrack> = []
+    let seen: Vec<u64> = []
+    for r in reps {
+        if r.kind == "text" && !(r.set != 0 && has_u64(seen, r.set)) {
+            let p = rep_plan(nodes, r, mpd_url, total_ms)
+            if p.err.is_empty() && !p.urls.is_empty() {
+                seen.push(r.set)
+                let lang = own_or_set(nodes, r.node, r.set, "lang")
+                if lang.is_empty() { lang = r.id.clone() }
+                let mime = lower(own_or_set(nodes, r.node, r.set, "mimeType"))
+                let ext = if mime.contains("ttml") { "ttml" } else if mime.contains("vtt") { "vtt" } else { sub_ext_of(p.urls[0].clone()) }
+                out.push(TextTrack { lang: if lang.is_empty() { "und" } else { lang }, ext: ext, urls: p.urls.clone() })
+            }
+        }
+    }
+    out
+}
+
+// ---- what the download learned, handed to the post steps: lines `key<TAB>value` in a shared list
+
+fn rec(mut m: MergeOpts, k: str, v: str) {
+    m.sink.push("${k}\t${v}")
+}
+
+/// Last value recorded under `k`, "" when none.
+pub fn rec_get(sink: Vec<str>, k: str) -> str {
+    if k.is_empty() { return "" }
+    let pre = "${k}\t"
+    let out = ""
+    for l in sink {
+        if l.starts_with(pre) { out = l[pre.len()..l.len()].clone() }
+    }
+    out
+}
+
+fn rec_first(mut m: MergeOpts, k: str, v: str) {
+    if rec_get(m.sink, k).is_empty() && !v.is_empty() { rec(mut m, k, v) }
+}
+
+fn rec_count(sink: Vec<str>, k: str) -> u64 {
+    let pre = "${k}\t"
+    let n: u64 = 0
+    for l in sink {
+        if l.starts_with(pre) { n += 1 }
+    }
+    n
+}
+
+/// Note a subtitle track: its language, its extension (`m3u8` means the URL is a playlist of WebVTT segments) and the URLs that make it up.
+fn rec_track(mut m: MergeOpts, lang: str, ext: str, urls: Vec<str>) {
+    let id = rec_count(m.sink, "subtrack")
+    rec(mut m, "subtrack", "${id}\t${safe_lang(lang)}\t${ext}")
+    for u in urls {
+        rec(mut m, "suburl", "${id}\t${u}")
+    }
+}
+
+/// A subtitle track noted during the download.
+pub struct SubRec { lang: str, ext: str, urls: Vec<str> }
+
+pub fn sub_recs(sink: Vec<str>) -> Vec<SubRec> {
+    let out: Vec<SubRec> = []
+    for l in sink {
+        if l.starts_with("subtrack\t") {
+            let f = l.split("\t")
+            if f.len() == 4 {
+                let urls: Vec<str> = []
+                for l2 in sink {
+                    if l2.starts_with("suburl\t") {
+                        let g = l2.split("\t")
+                        if g.len() == 3 && g[1] == f[1] { urls.push(g[2].clone()) }
+                    }
+                }
+                out.push(SubRec { lang: f[2].clone(), ext: f[3].clone(), urls: urls })
+            }
+        }
+    }
+    out
+}
+
+/// ffmpeg muxer for the container of a file name; "" when we cannot write metadata or subtitles into it.
+pub fn container_of(name: str) -> str {
+    let b = base_of(name)
+    if b.len() >= name.len() { return "" }
+    let x = lower(name[b.len() + 1..name.len()].clone())
+    if x == "mp4" || x == "m4v" { "mp4" } else if x == "mov" { "mov" } else if x == "mkv" { "matroska" } else if x == "webm" { "webm" } else { "" }
+}
+
+/// Three-letter code ffmpeg wants in a subtitle stream's `language` tag, from a two-letter (or longer, `en-US`) code; "" when unknown.
+pub fn lang3(l: str) -> str {
+    let t = norm_lang(l)
+    let p = t.find("-") ?? t.len()
+    let c = t[0..p].clone()
+    if c.len() == 3 { return c }
+    if c == "en" { "eng" } else if c == "ms" { "may" } else if c == "id" { "ind" } else if c == "fr" { "fra" } else if c == "de" { "deu" } else if c == "es" { "spa" } else if c == "pt" { "por" } else if c == "it" { "ita" } else if c == "ru" { "rus" } else if c == "ar" { "ara" } else if c == "zh" { "zho" } else if c == "ja" { "jpn" } else if c == "ko" { "kor" } else if c == "hi" { "hin" } else if c == "th" { "tha" } else if c == "vi" { "vie" } else if c == "tr" { "tur" } else if c == "nl" { "nld" } else { "" }
+}
+
+// ---- subtitle download, ffmpeg embedding, info.json
+
+/// A subtitle file that was written.
+pub struct SubFile { lang: str, file: str, url: str, ext: str }
+
+/// The body of `url` as text, "" after three tries (HTTP error, empty body, bad UTF-8).
+fn fetch_text(url: str, o: Opts) -> str needs { http.Client, std.sys.Clock } {
+    let n: u64 = 1
+    while n <= 3 {
+        pause(n)
+        let t: str = try {
+            let r = fetch(url, o)?
+            if r.status >= 200 && r.status < 300 {
+                r.text()?
+            } else {
+                wait_if_limited(r)
+                ""
+            }
+        } catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => "",
+        }
+        if !t.is_empty() { return t }
+        n += 1
+    }
+    ""
+}
+
+/// Fetch and write every noted track whose language matches `spec`: `<base>.<lang>.<ext>` next to `name`.
+/// An HLS track is a playlist of WebVTT segments, joined into one file; a track that cannot be fetched completely is skipped with a note.
+fn download_subs(recs: Vec<SubRec>, spec: str, name: str, o: Opts) -> Vec<SubFile> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let out: Vec<SubFile> = []
+    let used: Vec<str> = []
+    for r in recs {
+        if sub_lang_match(r.lang, spec) && !r.urls.is_empty() {
+            let parts: Vec<str> = []
+            let ok = true
+            let ext = r.ext.clone()
+            if r.ext == "m3u8" {
+                let pl = fetch_text(r.urls[0].clone(), o)
+                if pl.is_empty() {
+                    ok = false
+                } else if pl.trim().starts_with("#EXTM3U") {
+                    for u in segments(pl, r.urls[0].clone()) {
+                        let t = fetch_text(u.clone(), o)
+                        if t.is_empty() { ok = false }
+                        parts.push(t)
+                    }
+                } else {
+                    parts.push(pl)
+                }
+                ext = "vtt"
+            } else {
+                for u in r.urls {
+                    let t = fetch_text(u.clone(), o)
+                    if t.is_empty() { ok = false }
+                    parts.push(t)
+                }
+            }
+            if !ok || parts.is_empty() {
+                std.sys.Stdio.eprintln("bld-dl: subtitles ${r.lang}: could not fetch ${r.urls[0]}, skipped")
+            } else {
+                let file = sub_file(name, r.lang, ext)
+                let k: u64 = 2
+                while used.contains(file) {
+                    file = sub_file(name, "${r.lang}-${k}", ext)
+                    k += 1
+                }
+                used.push(file.clone())
+                let text = if ext == "vtt" { join_vtt(parts) } else { join_str(parts, "") }
+                std.sys.Fs.write_atomic(file, std.bytes.of_str(text))?
+                std.sys.Stdio.eprintln("bld-dl: wrote ${file}")
+                out.push(SubFile { lang: r.lang.clone(), file: file, url: r.urls[0].clone(), ext: ext })
+            }
+        }
+    }
+    out
+}
+
+/// One ffmpeg pass over the finished file `name`: adds the subtitle files as streams (`mov_text` in mp4/mov, copied otherwise) and/or sets `title` and `comment`;
+/// every stream is copied. true when ffmpeg ran and its output replaced `name`.
+fn run_embed(name: str, subs: Vec<SubFile>, title: str, source: str, meta: bool, fmt: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let tmp = "${name}.embed.tmp"
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args.push("-y")
+    cmd.args.push("-loglevel")
+    cmd.args.push("error")
+    cmd.args.push("-i")
+    cmd.args.push(name.clone())
+    for s in subs {
+        cmd.args.push("-i")
+        cmd.args.push(s.file.clone())
+    }
+    cmd.args.push("-map")
+    cmd.args.push("0:v?")
+    cmd.args.push("-map")
+    cmd.args.push("0:a?")
+    if subs.is_empty() {
+        cmd.args.push("-map")
+        cmd.args.push("0:s?")
+    }
+    let i: u64 = 1
+    while i <= subs.len() {
+        cmd.args.push("-map")
+        cmd.args.push("${i}")
+        i += 1
+    }
+    cmd.args.push("-c")
+    cmd.args.push("copy")
+    if !subs.is_empty() {
+        cmd.args.push("-c:s")
+        cmd.args.push(if fmt == "mp4" || fmt == "mov" { "mov_text" } else { "copy" })
+    }
+    let k: u64 = 0
+    for s in subs {
+        let l3 = lang3(s.lang)
+        if !l3.is_empty() {
+            cmd.args.push("-metadata:s:s:${k}")
+            cmd.args.push("language=${l3}")
+        }
+        k += 1
+    }
+    if meta {
+        if !title.is_empty() {
+            cmd.args.push("-metadata")
+            cmd.args.push("title=${title}")
+        }
+        cmd.args.push("-metadata")
+        cmd.args.push("comment=${source}")
+    }
+    cmd.args.push("-f")
+    cmd.args.push(fmt.clone())
+    cmd.args.push(tmp.clone())
+    let r = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
+    let zero = std.sys.Exit.Code { code: 0 }
+    if r.status != zero {
+        rm_quiet(tmp)
+        return false
+    }
+    try {
+        std.sys.Fs.rename(tmp, name)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Extension of a file name ("" when it has none).
+fn ext_of(name: str) -> str {
+    let b = base_of(name)
+    if b.len() >= name.len() { "" } else { name[b.len() + 1..name.len()].clone() }
+}
+
+/// What `--write-info-json` records, besides the headers.
+pub struct Info { url: str, final_url: str, title: str, ext: str, filesize: u64, ctype: str, duration_ms: u64, width: u64, height: u64, bw: u64 }
+
+/// The info.json text: url, final_url, title, ext, filesize, content_type, duration (when known), width/height/bandwidth of the chosen variant (when known),
+/// subtitles, http_headers without credentials, bld_dl_version. Valid JSON, UTF-8 as it is.
+pub fn info_json(i: Info, subs: Vec<SubFile>, embedded: bool, kept: bool, hs: Vec<Header>) -> str {
+    let f: Vec<str> = []
+    f.push("\"url\": \"${json_escape(i.url)}\"")
+    f.push("\"final_url\": \"${json_escape(i.final_url)}\"")
+    f.push("\"title\": \"${json_escape(i.title)}\"")
+    f.push("\"ext\": \"${json_escape(i.ext)}\"")
+    f.push("\"filesize\": ${i.filesize}")
+    f.push("\"content_type\": \"${json_escape(i.ctype)}\"")
+    if i.duration_ms > 0 { f.push("\"duration\": ${secs_json(i.duration_ms)}") }
+    if i.width > 0 { f.push("\"width\": ${i.width}") }
+    if i.height > 0 { f.push("\"height\": ${i.height}") }
+    if i.bw > 0 { f.push("\"bandwidth\": ${i.bw}") }
+    let items: Vec<str> = []
+    for s in subs {
+        items.push("{\"lang\": \"${json_escape(s.lang)}\", \"file\": \"${json_escape(if kept { s.file.clone() } else { "" })}\", \"url\": \"${json_escape(s.url)}\", \"embedded\": ${if embedded { "true" } else { "false" }}}")
+    }
+    f.push("\"subtitles\": [${join_str(items, ", ")}]")
+    f.push("\"http_headers\": ${json_headers(hs)}")
+    f.push("\"bld_dl_version\": \"0.4.0\"")
+    "{\n  ${join_str(f, ",\n  ")}\n}\n"
+}
+
+/// What to do after the media file is written.
+pub struct Post { write_subs: bool, embed_subs: bool, langs: str, info: bool, meta: bool }
+
+/// Subtitles, ffmpeg embedding and info.json for the file the download noted as its output. 0, or 6 when ffmpeg could not embed.
+fn finish_job(url: str, m: MergeOpts, p: Post, o: Opts) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let name = rec_get(m.sink, "out")
+    let wants = p.write_subs || p.embed_subs || p.info || p.meta
+    if !wants { return 0 }
+    if name.is_empty() || !std.sys.Fs.exists(name)? {
+        std.sys.Stdio.eprintln("bld-dl: no single output file, skipping subtitles, metadata and info.json")
+        return 0
+    }
+    let title = rec_get(m.sink, "title")
+    let rc: u8 = 0
+    let files: Vec<SubFile> = []
+    if p.write_subs || p.embed_subs {
+        files = download_subs(sub_recs(m.sink), p.langs, name, o)?
+        if files.is_empty() { std.sys.Stdio.eprintln("bld-dl: no subtitles matched --sub-langs ${p.langs}") }
+    }
+    let embed_subs: Vec<SubFile> = []
+    if p.embed_subs {
+        for s in files {
+            if s.ext == "vtt" || s.ext == "srt" { embed_subs.push(SubFile { lang: s.lang.clone(), file: s.file.clone(), url: s.url.clone(), ext: s.ext.clone() }) }
+        }
+    }
+    let embedded = false
+    if !embed_subs.is_empty() || p.meta {
+        let fmt = container_of(name)
+        if fmt.is_empty() {
+            std.sys.Stdio.eprintln("bld-dl: cannot embed into ${name} (ffmpeg embedding needs .mp4, .m4v, .mov, .mkv or .webm); subtitle files are kept")
+        } else if run_embed(name, embed_subs, title, url, p.meta, fmt) {
+            embedded = !embed_subs.is_empty()
+            std.sys.Stdio.eprintln("bld-dl: embedded ${embed_subs.len()} subtitle track(s)${if p.meta { " and metadata" } else { "" }} into ${name}")
+        } else {
+            std.sys.Stdio.eprintln("bld-dl: ffmpeg is missing or failed; ${name} is unchanged")
+            rc = 6
+        }
+    }
+    if embedded && !p.write_subs {
+        for s in embed_subs { rm_quiet(s.file.clone()) }
+    }
+    if p.info {
+        let stem = base_of(name)
+        let ttl = if title.is_empty() { url_stem(name) } else { title.clone() }
+        let info = Info { url: url.clone(), final_url: if rec_get(m.sink, "final_url").is_empty() { url.clone() } else { rec_get(m.sink, "final_url") }, title: ttl, ext: ext_of(name), filesize: std.sys.Fs.stat(name)?.len, ctype: rec_get(m.sink, "ctype"), duration_ms: rec_get(m.sink, "duration_ms").parse_u64() ?? 0, width: rec_get(m.sink, "width").parse_u64() ?? 0, height: rec_get(m.sink, "height").parse_u64() ?? 0, bw: rec_get(m.sink, "bw").parse_u64() ?? 0 }
+        let path = "${stem}.info.json"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(info_json(info, files, embedded, !embedded || p.write_subs, o.headers)))?
+        std.sys.Stdio.eprintln("bld-dl: wrote ${path}")
+    }
+    rc
+}
+
+
+/// `--list`: what the URL offers and where each item came from, one `URL<TAB>source` line per item (subtitles as `subtitle:<lang>`); the title goes to stderr.
+/// Exit 3 when nothing is found.
+fn list_media(url: str, o: Opts) -> u8 needs { http.Client, std.sys.Stdio } fails { http.ClientError, http.InvalidHeader, std.sys.IoError } {
+    let r = first_fetch(url, o)?
+    let ctype = r.header("content-type") ?? ""
+    let lines: Vec<str> = []
+    if r.status < 200 || r.status >= 300 {
+        std.sys.Stdio.eprintln("bld-dl: HTTP ${r.status}")
+        return 1
+    }
+    if is_hls(url, ctype) {
+        let text = r.text()?
+        lines.push("${url}\thls")
+        for s in hls_subs(text, url) {
+            lines.push("${s.url}\tsubtitle:${s.lang}")
+        }
+    } else if is_dash(url, ctype) {
+        let nodes = xml_nodes(r.text()?)
+        lines.push("${url}\tdash")
+        let total_ms = mpd_total_ms(nodes)
+        for t in dash_text_tracks(nodes, mpd_reps(nodes), url, total_ms) {
+            lines.push("${t.urls[0]}\tsubtitle:${t.lang}")
+        }
+    } else if is_media_type(url, ctype) {
+        lines.push("${url}\tdirect")
+    } else {
+        let page = extract_page(r.text()?, url)
+        if !page.title.is_empty() { std.sys.Stdio.eprintln("bld-dl: title: ${page.title}") }
+        for f in page.media {
+            lines.push("${f.url}\t${f.src}")
+        }
+        for t in page.subs {
+            lines.push("${t.url}\tsubtitle:${t.lang}")
+        }
+    }
+    for l in lines {
+        std.sys.Stdio.write_out(std.bytes.of_str("${l}\n"))?
+    }
+    if lines.is_empty() { 3 } else { 0 }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
@@ -1694,6 +2857,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     let no_merge = false
     let keep = false
     let mfmt = "mp4"
+    let write_subs = false
+    let embed_subs = false
+    let sub_langs = "en.*,en"
+    let write_info = false
+    let embed_meta = false
     let hdrs: Vec<Header> = []
     let cookie_strs: Vec<str> = []
     let cookie_files: Vec<str> = []
@@ -1728,6 +2896,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                 return 2
             }
             i += 1
+        } else if a == "--write-subs" {
+            write_subs = true
+        } else if a == "--embed-subs" {
+            embed_subs = true
+        } else if a == "--sub-langs" && i + 1 < args.len() {
+            sub_langs = args[i + 1].clone()
+            i += 1
+        } else if a == "--write-info-json" {
+            write_info = true
+        } else if a == "--embed-metadata" {
+            embed_meta = true
         } else if a == "--list" {
             list = true
         } else if a == "--no-page" {
@@ -1756,7 +2935,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             cookie_files.push(args[i + 1].clone())
             i += 1
         } else if a == "--version" {
-            info = "bld-dl 0.3.0"
+            info = "bld-dl 0.4.0"
         } else if a == "-h" || a == "--help" {
             info = USAGE
         } else if a.starts_with("-") && a.len() > 1 {
@@ -1785,7 +2964,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         std.sys.Stdio.eprintln("bld-dl: --audio wants an http:// or https:// URL\n${USAGE}")
         return 2
     }
-    let mo = MergeOpts { no_merge: no_merge, keep: keep, fmt: mfmt.clone() }
+    let mo = MergeOpts { no_merge: no_merge, keep: keep, fmt: mfmt.clone(), sink: [] }
+    let post = Post { write_subs: write_subs, embed_subs: embed_subs, langs: sub_langs.clone(), info: write_info, meta: embed_meta }
     let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000
     let cookies: Vec<Cookie> = []
     for cs in cookie_strs {
@@ -1806,18 +2986,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         provide { std.tasks.PoolTasks, http.DnsLookup, Ipv4First, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: lu.starts_with("http://"), allow_private_ips: is_loopback(host_of(url)) }), http.Client.Redirects(http.RedirectConfig {}) } {
             let chk = req_strict(url, opts)?
             if list {
-                let found = find_media(fetch(url, opts)?.text()?)
-                for u in found {
-                    std.sys.Stdio.write_out(std.bytes.of_str("${u}\n"))?
-                }
-                return if found.is_empty() { 3 } else { 0 }
+                return list_media(url, opts)?
             }
             // --no-page: never scan an HTML page for links (callers like `dl` hand pages to yt-dlp)
             if !audio.is_empty() {
                 let chk2 = req_strict(audio, opts)?
-                return download_pair(url, audio, if out.is_empty() { merge_name(url, mfmt) } else { out.clone() }, jobs, resume, rate, mo, opts)?
+                let prc = download_pair(url, audio, if out.is_empty() { merge_name(url, mfmt) } else { out.clone() }, jobs, resume, rate, mut mo, opts)?
+                if prc != 0 { return prc }
+                return finish_job(url, mo, post, opts)?
             }
-            return download(url, out, if nopage { 1 } else { 0 }, jobs, resume, rate, mo, opts)?
+            let drc = download(url, out, if nopage { 1 } else { 0 }, jobs, resume, rate, mut mo, opts)?
+            if drc != 0 { return drc }
+            return finish_job(url, mo, post, opts)?
         }
     } catch {
         http.ClientError.Request { kind, .. } => {
@@ -2004,7 +3184,7 @@ test "user user-agent replaces the default, exactly one is sent" {
     let d = with_default_ua([])
     assert d.len() == 1
     assert d[0].value == DEFAULT_UA
-    assert DEFAULT_UA.ends_with("bld-dl/0.3.0")
+    assert DEFAULT_UA.ends_with("bld-dl/0.4.0")
     let u = with_default_ua(set_header(set_header([], "Accept", "*/*"), "User-Agent", "curl/8"))
     assert u.len() == 2
     assert u[0].name == "Accept"
@@ -2307,4 +3487,265 @@ test "merged output names" {
     assert merge_name("https://a.com/d/clip.v1.mp4", "mkv") == "clip.v1.mkv"
     assert merge_name("https://a.com/d/", "mp4") == "video.mp4"
     assert merge_name("https://a.com/d/noext", "mp4") == "noext.mp4"
+}
+
+// ---------------------------------------------------------------- 0.4.0 tests: page extractor, subtitles, metadata
+
+test "html_decode: named, numeric, unknown kept, no double decoding, UTF-8 untouched" {
+    assert html_decode("a&amp;b") == "a&b"
+    assert html_decode("x=1&amp;y=2&amp;z") == "x=1&y=2&z"
+    assert html_decode("&lt;b&gt; &quot;q&quot; &apos;") == "<b> \"q\" '"
+    assert html_decode("it&#39;s &#x41;&#X42;") == "it's AB"
+    assert html_decode("&amp;lt;") == "&lt;"
+    assert html_decode("&nosuch; & alone &") == "&nosuch; & alone &"
+    assert html_decode("Café ☕ &amp; thé") == "Café ☕ & thé"
+    assert html_decode("it&#8217;s") == "it’s"
+    assert html_decode("&#128512;") == "😀"
+    assert html_decode("plain") == "plain"
+}
+
+test "JSON-LD: single VideoObject with contentUrl, escaped slashes and \\u0026" {
+    let h = r#"<html><head><script type="application/ld+json">{"@context":"https:\/\/schema.org","@type":"VideoObject","name":"Hello \"World\"","contentUrl":"https:\/\/cdn.x.com\/v\/a.mp4?k=1\u0026e=2"}</script></head></html>"#
+    let p = extract_page(h, "https://site.com/p/page.html")
+    assert p.media.len() == 1
+    assert p.media[0].url == "https://cdn.x.com/v/a.mp4?k=1&e=2"
+    assert p.media[0].src == "json-ld contentUrl"
+    assert p.title == "Hello \"World\""
+}
+
+test "JSON-LD: @graph array, only the VideoObject counts, relative url resolved" {
+    let h = r#"<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebPage","name":"x","url":"https://site.com/p/x.mp4"},{"@type":"VideoObject","name":"Ujian JSON-LD","contentUrl":"/p/a.mp4"}]}</script><title>Fallback</title>"#
+    let p = extract_page(h, "http://127.0.0.1:9/p/jsonld.html")
+    assert p.media.len() >= 1
+    assert p.media[0].url == "http://127.0.0.1:9/p/a.mp4"
+    assert p.media[0].src == "json-ld contentUrl"
+    assert p.title == "Ujian JSON-LD"
+}
+
+test "JSON-LD: a script with two objects (array, and two concatenated), @type array" {
+    let arr = r#"<script type="application/ld+json">[{"@type":"ImageObject","contentUrl":"https://x.com/i.jpg"},{"@type":["Thing","VideoObject"],"contentUrl":"https://x.com/v.mp4"}]</script>"#
+    let p = extract_page(arr, "https://x.com/")
+    assert p.media.len() == 1
+    assert p.media[0].url == "https://x.com/v.mp4"
+    let two = "<script type='application/ld+json'>{\"@type\":\"Organization\",\"url\":\"https://o.com\"}\n{\"@type\":\"VideoObject\",\"embedUrl\":\"https://x.com/embed/1\",\"contentUrl\":\"https://x.com/c.mp4\"}</script>"
+    let q = extract_page(two, "https://x.com/")
+    assert q.media.len() == 2
+    assert q.media[0].url == "https://x.com/c.mp4"
+    assert q.media[0].src == "json-ld contentUrl"
+    assert q.media[1].url == "https://x.com/embed/1"
+    assert q.media[1].src == "json-ld embedUrl"
+}
+
+test "og:video precedence: secure_url, og:video, og:video:url, twitter stream, then <video>" {
+    let h = r#"<head><meta property="og:video:url" content="https://h/3.mp4"><meta name="twitter:player:stream" content="https://h/4.mp4"><meta property="og:video" content="https://h/2.mp4"><meta property="og:video:secure_url" content="https://h/1.mp4"><meta property="og:title" content="OG &amp; Title"></head><body><video src="https://h/5.mp4"></video></body>"#
+    let p = extract_page(h, "https://h/page")
+    assert p.media.len() == 5
+    assert p.media[0].url == "https://h/1.mp4"
+    assert p.media[0].src == "og:video:secure_url"
+    assert p.media[1].url == "https://h/2.mp4"
+    assert p.media[1].src == "og:video"
+    assert p.media[2].url == "https://h/3.mp4"
+    assert p.media[2].src == "og:video:url"
+    assert p.media[3].url == "https://h/4.mp4"
+    assert p.media[3].src == "twitter:player:stream"
+    assert p.media[4].src == "video src"
+    assert p.title == "OG & Title"
+}
+
+test "JSON-LD beats og:video; og:title beats JSON-LD name beats <title>" {
+    let h = r#"<title>T</title><meta property="og:video" content="https://h/og.mp4"><script type="application/ld+json">{"@type":"VideoObject","name":"LD name","contentUrl":"https://h/ld.mp4"}</script>"#
+    let p = extract_page(h, "https://h/")
+    assert p.media[0].url == "https://h/ld.mp4"
+    assert p.media[1].url == "https://h/og.mp4"
+    assert p.title == "LD name"
+    let h2 = h.replace("<title>T</title>", "<title>T</title><meta property=\"og:title\" content=\"OG\">")
+    assert extract_page(h2, "https://h/").title == "OG"
+    assert extract_page("<html><HEAD><TITLE> Café \n ☕ &amp; co </TITLE></HEAD></html>", "https://h/").title == "Café ☕ & co"
+}
+
+test "<video>, <source>, <track>: relative urls, &amp; decoded, only subtitles and captions tracks" {
+    let h = r#"<body><video controls src="a.mp4?x=1&amp;y=2"><source src="../b.webm" type="video/webm"><track kind="subtitles" src="s.en.vtt" srclang="en"><track kind="captions" src="/c.vtt" srclang="ms" label="Melayu"><track kind="chapters" src="ch.vtt" srclang="en"><track src="nokind.vtt" srclang="fr"></video></body>"#
+    let p = extract_page(h, "https://h.com/dir/sub/page.html")
+    assert p.media.len() == 2
+    assert p.media[0].url == "https://h.com/dir/sub/a.mp4?x=1&y=2"
+    assert p.media[0].src == "video src"
+    assert p.media[1].url == "https://h.com/dir/sub/../b.webm"
+    assert p.media[1].src == "source src"
+    assert p.subs.len() == 3
+    assert p.subs[0].url == "https://h.com/dir/sub/s.en.vtt"
+    assert p.subs[0].lang == "en"
+    assert p.subs[1].url == "https://h.com/c.vtt"
+    assert p.subs[1].lang == "ms"
+    assert p.subs[2].url == "https://h.com/dir/sub/nokind.vtt"
+    assert p.subs[2].lang == "fr"
+}
+
+test "page scan falls back to find_media; unquoted and single-quoted attributes; non-ASCII page" {
+    let h = "<p>Café ☕ — 日本語</p><a href=\"https://cdn.x.com/s.m3u8\">x</a><video src=v.mp4></video><source src='w.mp4'>"
+    let p = extract_page(h, "https://x.com/a/b")
+    assert p.media.len() == 3
+    assert p.media[0].url == "https://x.com/a/v.mp4"
+    assert p.media[1].url == "https://x.com/a/w.mp4"
+    assert p.media[2].url == "https://cdn.x.com/s.m3u8"
+    assert p.media[2].src == "page scan"
+    assert extract_page("<p>nothing here ☕</p>", "https://x.com/").media.is_empty()
+    assert extract_page("<video src=\"data:video/mp4;base64,AAAA\"></video>", "https://x.com/").media.is_empty()
+}
+
+test "sub-lang matching: en.* matches en-US, all matches everything, plain names are exact" {
+    assert sub_lang_match("en-US", "en.*,en")
+    assert sub_lang_match("en", "en.*,en")
+    assert sub_lang_match("EN-gb", "en.*")
+    assert !sub_lang_match("ms", "en.*,en")
+    assert !sub_lang_match("fr", "en.*,en")
+    assert sub_lang_match("ms", "all")
+    assert sub_lang_match("anything", " ALL ")
+    assert sub_lang_match("ms", "en.*, ms")
+    assert !sub_lang_match("en-US", "en")
+    assert sub_lang_match("en_US", "en-US")
+    assert !sub_lang_match("en", "")
+    assert sub_lang_match("pt-BR", "pt.*,es")
+}
+
+test "json_escape: quotes, backslash, newline, control chars as \\u00XX, UTF-8 passes through" {
+    assert json_escape("plain") == "plain"
+    assert json_escape("a\"b\\c") == "a\\\"b\\\\c"
+    assert json_escape("l1\nl2\tx\r") == "l1\\nl2\\tx\\r"
+    assert json_escape("bell\u{01}end") == "bell\\u0001end"
+    assert json_escape("Café ☕ 日本語 😀") == "Café ☕ 日本語 😀"
+    assert json_escape("") == ""
+    assert json_escape("</script>") == "</script>"
+}
+
+test "secs_json and json_headers: no Cookie or credentials, values escaped" {
+    assert secs_json(0) == "0.000"
+    assert secs_json(12345) == "12.345"
+    assert secs_json(60050) == "60.050"
+    let hs = set_header(set_header(set_header(set_header([], "User-Agent", "ua/1"), "Cookie", "secret=TOPSECRET"), "Authorization", "Bearer TOPSECRET"), "X-Q", "a\"b")
+    let j = json_headers(hs)
+    assert !j.contains("TOPSECRET")
+    assert !lower(j).contains("cookie")
+    assert j == "{\"User-Agent\": \"ua/1\", \"X-Q\": \"a\\\"b\"}"
+    assert json_headers([]) == "{}"
+}
+
+test "join_vtt keeps one WEBVTT header and drops repeated headers and X-TIMESTAMP-MAP in later segments" {
+    let a = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:126000,LOCAL:00:00:00.000\n\n00:00:01.000 --> 00:00:02.000\nhello-1\n"
+    let b = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:126000,LOCAL:00:00:00.000\n\n00:00:05.000 --> 00:00:06.000\nhello-2\n"
+    let c = "WEBVTT\r\n\r\nX-TIMESTAMP-MAP=MPEGTS:1,LOCAL:0\r\n\r\n00:00:09.000 --> 00:00:10.000\nhello-3\r\n"
+    let j = join_vtt([a.clone(), b.clone(), c.clone()])
+    assert j.starts_with("WEBVTT")
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < j.len() {
+        let k = j.find_from("WEBVTT", at) ?? j.len()
+        if k < j.len() { count += 1 }
+        at = k + 6
+    }
+    assert count == 1
+    let maps: u64 = 0
+    for l in j.lines() {
+        if l.starts_with("X-TIMESTAMP-MAP") { maps += 1 }
+    }
+    assert maps == 1
+    assert j.contains("hello-1")
+    assert j.contains("hello-2")
+    assert j.contains("hello-3")
+    assert j.contains("00:00:05.000 --> 00:00:06.000")
+    assert j.contains("00:00:09.000 --> 00:00:10.000")
+    assert j == "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:126000,LOCAL:00:00:00.000\n\n00:00:01.000 --> 00:00:02.000\nhello-1\n\n00:00:05.000 --> 00:00:06.000\nhello-2\n\n00:00:09.000 --> 00:00:10.000\nhello-3\n"
+    assert join_vtt([]) == "WEBVTT\n"
+    assert join_vtt([a.clone()]) == a
+}
+
+test "join_vtt: a BOM on the first segment is dropped and a header-less later segment is kept whole" {
+    let a = "\u{FEFF}WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nx\n"
+    let b = "00:00:03.000 --> 00:00:04.000\ny\n"
+    let j = join_vtt([a.clone(), b.clone()])
+    assert j.starts_with("WEBVTT\n")
+    assert j.contains("\ny\n")
+    assert j.contains("x\n\n00:00:03.000")
+}
+
+test "subtitle file names: <base>.<lang>.<ext>, extension of -o replaced, lang made safe" {
+    assert sub_file("v.mp4", "en", "vtt") == "v.en.vtt"
+    assert sub_file("out/dir.x/clip.tar.mkv", "ms", "vtt") == "out/dir.x/clip.tar.ms.vtt"
+    assert sub_file("noext", "en-US", "srt") == "noext.en-US.srt"
+    assert sub_file("v.ts", "a/b c", "ttml") == "v.a_b_c.ttml"
+    assert sub_file("out.dir/noext", "en", "vtt") == "out.dir/noext.en.vtt"
+    assert sub_ext_of("https://h/x/sub.en.vtt?a=1") == "vtt"
+    assert sub_ext_of("https://h/x/sub.SRT") == "srt"
+    assert sub_ext_of("https://h/x/sub.xml") == "ttml"
+    assert sub_ext_of("https://h/x/sub") == "vtt"
+}
+
+test "HLS subtitle renditions: language, group of the best variant, relative URIs" {
+    let m = "#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"sub-en.m3u8\"\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Melayu\",LANGUAGE=\"ms\",URI=\"t/sub-ms.m3u8\"\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"other\",NAME=\"Francais\",URI=\"fr.m3u8\"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"a\",URI=\"a.m3u8\"\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"NoUri\",LANGUAGE=\"de\"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=320x240,SUBTITLES=\"subs\"\nv.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=200000,SUBTITLES=\"other\"\nlow.m3u8\n"
+    let s = hls_subs(m, "https://a.com/d/master.m3u8")
+    assert s.len() == 2
+    assert s[0].lang == "en"
+    assert s[0].url == "https://a.com/d/sub-en.m3u8"
+    assert s[1].lang == "ms"
+    assert s[1].url == "https://a.com/d/t/sub-ms.m3u8"
+    let nogroup = "#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"g\",NAME=\"Francais\",URI=\"fr.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n"
+    let n = hls_subs(nogroup, "https://a.com/master.m3u8")
+    assert n.len() == 1
+    assert n[0].lang == "francais"
+    let vi = best_variant_info(m)
+    assert vi.bw == 800000
+    assert vi.width == 320
+    assert vi.height == 240
+    assert vi.subs == "subs"
+    assert best_variant_info("#EXTM3U\n#EXTINF:4,\ns.ts\n").bw == 0
+}
+
+test "playlist duration from EXTINF" {
+    assert extinf_ms("#EXTM3U\n#EXTINF:4.0,\na.ts\n#EXTINF:3.5,title\nb.ts\n#EXTINF:2,\nc.ts\n#EXT-X-ENDLIST\n") == 9500
+    assert extinf_ms("#EXTM3U\n#EXTINF:0.04,\na.ts\n") == 40
+    assert extinf_ms("nothing") == 0
+}
+
+const TEST_MPD_SUBS: str = r#"<?xml version="1.0"?><MPD type="static" mediaPresentationDuration="PT8S"><Period><AdaptationSet contentType="video" mimeType="video/mp4"><Representation id="v" bandwidth="500000" width="320" height="240"><BaseURL>v.mp4</BaseURL></Representation></AdaptationSet><AdaptationSet contentType="text" mimeType="text/vtt" lang="en"><Representation id="s1" bandwidth="100"><BaseURL>subs/en.vtt</BaseURL></Representation></AdaptationSet><AdaptationSet mimeType="application/ttml+xml" lang="ms"><Representation id="s2" bandwidth="100"><BaseURL>subs/ms.xml</BaseURL></Representation></AdaptationSet><AdaptationSet contentType="text" lang="fr"><Representation id="s3" mimeType="text/vtt" bandwidth="100"><SegmentTemplate media="fr-$Number$.vtt" duration="4" startNumber="0"/></Representation></AdaptationSet></Period></MPD>"#
+
+test "DASH text AdaptationSets are found with lang and extension; video and audio picks are unaffected" {
+    let nodes = xml_nodes(TEST_MPD_SUBS)
+    let reps = mpd_reps(nodes)
+    assert reps.len() == 4
+    assert pick_best(reps, "video").is_some()
+    assert pick_best(reps, "audio").is_none()
+    let t = dash_text_tracks(nodes, reps, "http://h/d/m.mpd", 8000)
+    assert t.len() == 3
+    assert t[0].lang == "en"
+    assert t[0].ext == "vtt"
+    assert t[0].urls.len() == 1
+    assert t[0].urls[0] == "http://h/d/subs/en.vtt"
+    assert t[1].lang == "ms"
+    assert t[1].ext == "ttml"
+    assert t[1].urls[0] == "http://h/d/subs/ms.xml"
+    assert t[2].lang == "fr"
+    assert t[2].ext == "vtt"
+    assert t[2].urls.len() == 2
+    assert t[2].urls[1] == "http://h/d/fr-1.vtt"
+}
+
+test "containers for ffmpeg embedding and language codes" {
+    assert container_of("a/b/v.mp4") == "mp4"
+    assert container_of("v.M4V") == "mp4"
+    assert container_of("v.mkv") == "matroska"
+    assert container_of("v.ts") == ""
+    assert container_of("noext") == ""
+    assert container_of("dir.mkv/noext") == ""
+    assert lang3("en") == "eng"
+    assert lang3("ms-MY") == "may"
+    assert lang3("eng") == "eng"
+    assert lang3("zz") == ""
+    assert lang3("") == ""
+}
+
+test "sink records: last value wins, first-set is kept" {
+    let s: Vec<str> = ["a\t1", "b\t2", "a\t3"]
+    assert rec_get(s, "a") == "3"
+    assert rec_get(s, "b") == "2"
+    assert rec_get(s, "c") == ""
+    assert rec_get(s, "") == ""
 }

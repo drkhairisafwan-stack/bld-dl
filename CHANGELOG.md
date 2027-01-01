@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.0 - 2027-01-01
+- New: subtitles. `--write-subs`, `--sub-langs LIST` (comma list, `all`, patterns like `en.*`; default `en.*,en`), `--embed-subs` (ffmpeg; mov_text for mp4, copy for mkv). Sources: HLS `TYPE=SUBTITLES` renditions (WebVTT segments joined, one header), DASH text AdaptationSets, HTML `<track>`.
+- New: `--write-info-json` (url, final_url, title, ext, filesize, content_type, duration, width/height/bandwidth, subtitles, headers without Cookie, version) and `--embed-metadata` (title and source URL via ffmpeg `-c copy`).
+- New: generic page extractor: JSON-LD `VideoObject` (incl. `@graph`), `og:video`, `twitter:player:stream`, `<video>`/`<source>` (entities decoded), then the old media-link scan; title from og:title or `<title>`. `--list` shows where each URL came from.
+- Exit 6 (new) when ffmpeg is missing or fails to merge or embed; the separate files are kept. Exit 5 stays "size cap hit".
+- Tests: 58 unit tests; `e2e_local.sh` 13 local checks; Hermes acceptance scripts (DASH/merge 7, subtitles/metadata/pages 12) all pass; smoke 32/32; TikTok and Instagram byte-identical to yt-dlp (YouTube skipped: yt-dlp extraction was bot-checked on this network).
+
+## 0.3.0 - 2027-01-01
+- New: static DASH (`.mpd`): SegmentTemplate with `$Number$` (incl. `%0Nd`), `$Time$`, `$RepresentationID$`, `$Bandwidth$`, SegmentTimeline or duration-based counts, SegmentList, single-file BaseURL/SegmentBase; BaseURL chain resolved. Best video (height, then bandwidth) and best audio (bandwidth). ContentProtection or dynamic MPD: exit 4.
+- New: ffmpeg merge (`-c copy`) for DASH, for HLS variants with a separate `EXT-X-MEDIA:TYPE=AUDIO` rendition, and for `--audio URL`. `--merge-format mp4|mkv`, `--no-merge`, `--keep-parts`.
+- Real stream: Shaka "angel-one" DASH merged to 60.0 s h264+aac in 7.5 s (yt-dlp 6.6 s, chose VP9).
+
+## 0.2.0 - 2027-01-01
+- New: AES-128 HLS (RFC 8216): key per `EXT-X-KEY` (fetched once with the same headers/cookies, must be 16 bytes), explicit IV or media-sequence IV, METHOD=NONE; decrypted with `openssl` (no AES in Blood; std.crypto is unaudited). SAMPLE-AES or non-identity KEYFORMAT: exit 4. Resume works for encrypted streams.
+- New: `--limit-rate RATE` (e.g. `500K`, `2M`) across all workers for direct, ranged and HLS downloads.
+- New: small single-response files resume with `Range: bytes=N-` (206 appends, 200 restarts, 416 with matching size = done).
+- Tests: 28 unit tests; `e2e_local.sh` with a local Range-capable server (13 checks).
+
 ## 0.1.0 - 2027-01-01
 - New: request details from yt-dlp. `-H/--add-header "Name: value"` (repeatable, sent on every request incl. range chunks and HLS), `--user-agent`, `--referer`, `--cookie STR` (plain `a=1; b=2` or yt-dlp's cookies field with Domain/Path/Secure/Expires attributes, quotes stripped), `--cookies FILE` (Netscape cookies.txt, `#HttpOnly_` ok). A user `User-Agent` replaces the default; a header without a colon is rc 2.
 - Cookies are sent per request URL: Domain must equal the host or be a parent (`.domain`), Secure only over https, a cookie without Domain only to the command-line host, expired ones dropped. Cookies with non-ASCII or control bytes are skipped (not sent). Cross-origin redirects still strip Cookie.
