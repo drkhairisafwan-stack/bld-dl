@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.1 - 2027-01-02
+- Fixed: `blood lint` exited 1 on 10 warnings (empty `catch` arms, needless clones, unused bindings), so `make test` failed. Clones removed in `join_vtt`; the two `req_strict` validation calls in `main` keep their `?` under `_chk`/`_chk2`. `blood-lint.json` allows `empty_catch_swallow` because those arms return a fallback on purpose (empty text for a retry, missing file ignored). Lint now exits 0 with advice only.
+- No change to downloads, output bytes, flags or exit codes.
+
 ## 0.5.0 - 2027-01-01
 - Changed: resolved addresses are cached per host for the life of one run (`http.HostLookup.Cached`, stacked between `http.DnsLookup` and `Ipv4First`). HLS and ranged downloads no longer repeat the DNS lookup on every new connection, which matters where the AAAA query waits up to 10 s (0.0.3 note in docs/FINDINGS.md). IPv4-first ordering, errors, output bytes, flags and exit codes are unchanged; failed lookups are not cached.
 - Tests: new `blood_dl_tests.blood` (resolve called once per host across several calls, IPv4 still first).
