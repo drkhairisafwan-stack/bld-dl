@@ -1,4 +1,4 @@
-// Tests for the per-run DNS address cache (0.5.1). Other unit tests live in main.blood.
+// Tests for the per-run DNS address cache (0.5.1) and for --sha256/--retries (0.6.0). Other unit tests live in main.blood.
 namespace blood_dl
 
 /// A resolver that counts its calls and answers IPv6 before IPv4, like a real dual-stack host.
@@ -28,5 +28,52 @@ test "per-run cache resolves each host once and keeps IPv4 first" {
         assert first_addr("b.test")? == "104.20.23.154"
         assert first_addr("a.test")? == "104.20.23.154"
         assert lookup_calls(calls) == 2u64
+    }
+}
+
+// 0.6.0: --sha256 and --retries.
+test "valid_sha256 accepts 64 hex chars in any case and rejects the rest" {
+    let h = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert valid_sha256(h)
+    assert valid_sha256("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")
+    assert !valid_sha256("")
+    assert !valid_sha256("abc")
+    assert !valid_sha256("${h}0")
+    assert !valid_sha256("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015a")
+    assert !valid_sha256("ga7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert !valid_sha256("é7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}
+
+test "parse_retries takes 1 to 10 only" {
+    assert parse_retries("1") == Option.Some(1u64)
+    assert parse_retries("3") == Option.Some(3u64)
+    assert parse_retries("10") == Option.Some(10u64)
+    assert parse_retries("0").is_none()
+    assert parse_retries("11").is_none()
+    assert parse_retries("-1").is_none()
+    assert parse_retries("abc").is_none()
+    assert parse_retries("").is_none()
+}
+
+test "backoff stays 0, 1 s, 3 s and holds at 3 s for later tries" {
+    assert backoff_ms(1u64) == 0u64
+    assert backoff_ms(2u64) == 1000u64
+    assert backoff_ms(3u64) == 3000u64
+    assert backoff_ms(10u64) == 3000u64
+}
+
+test "sha256 of a file matches, and a mismatch deletes the file and returns 7" {
+    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    provide { std.sys.Host } {
+        // the mismatch case deletes the file, so nothing is left behind
+        let path = "/tmp/bld-dl-sha256-test.bin"
+        std.sys.Fs.write(path, std.bytes.of_str("abc"))?
+        assert sha256_file(path) == abc
+        assert verify_sha256(path, "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD") == 0u8
+        assert std.sys.Fs.exists(path)?
+        let bad = "0000000000000000000000000000000000000000000000000000000000000000"
+        assert verify_sha256(path, bad) == 7u8
+        assert !std.sys.Fs.exists(path)?
+        assert sha256_file(path) == ""
     }
 }

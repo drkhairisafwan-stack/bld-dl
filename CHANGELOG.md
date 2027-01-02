@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0 - 2027-01-02
+- New: `--sha256 HEX` (64 hex digits, either case, else exit 2). After a successful download (not `--list`) the output file is hashed with `openssl dgst -sha256 -r` (Blood has no audited SHA-256; same subprocess approach as AES-128 HLS). Mismatch: the file is deleted, `bld-dl: sha256 mismatch (expected X, got Y)` goes to stderr, exit 7 (new code). The check runs on the downloaded bytes, before `--embed-subs`/`--embed-metadata` rewrite the file. Exit 1 when openssl cannot hash the file or the download produced no single output file (e.g. `--no-merge`); the file is kept.
+- New: `--retries N` (1 to 10, default 3, else exit 2): tries per chunk, HLS segment, small request (subtitles, key, playlist text) and 429/503 wait loop. It replaces the fixed `3` in `fetch_seg`, `chunk_to`, `fetch_text` and `download`, carried in `Opts`. Default behaviour and the 0 s / 1 s / 3 s backoff are unchanged (tries beyond the third wait 3 s).
+- Tests: valid_sha256, parse_retries, backoff, and a real hash/mismatch check on a temp file (needs openssl) in `blood_dl_tests.blood`.
+- No change to output bytes, existing flags or existing exit codes.
+
 ## 0.5.1 - 2027-01-02
 - Fixed: `blood lint` exited 1 on 10 warnings (empty `catch` arms, needless clones, unused bindings), so `make test` failed. Clones removed in `join_vtt`; the two `req_strict` validation calls in `main` keep their `?` under `_chk`/`_chk2`. `blood-lint.json` allows `empty_catch_swallow` because those arms return a fallback on purpose (empty text for a retry, missing file ignored). Lint now exits 0 with advice only.
 - No change to downloads, output bytes, flags or exit codes.

@@ -9,7 +9,7 @@
 
 A fast, small downloader written in [Blood](https://github.com/anomalyco/blood). It downloads direct files, HLS (including AES-128), DASH, subtitles and pages that embed their video, merges video and audio with ffmpeg, and writes metadata. It is still a **companion to yt-dlp for big sites**: it has no site-specific extractors, so for YouTube, TikTok, Instagram and the like let yt-dlp find the media URLs (`yt-dlp -J`) and let bld-dl download them (the `dl` wrapper does this).
 
-Status: **0.5.1, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
+Status: **0.6.0, pre-alpha**. Blood itself is pre-alpha and its TLS is unaudited (see [SECURITY.md](SECURITY.md)).
 
 ## Install
 
@@ -30,6 +30,8 @@ bld-dl https://host/page --list                 # print media URLs found in the 
 bld-dl https://host/x.webm --no-page -o x.webm  # never scan an HTML page; exit 3 instead
 bld-dl https://host/big.mp4 --no-resume -o b.mp4 # ignore any partial download and start over
 bld-dl https://host/big.mp4 --limit-rate 2M -o b.mp4  # cap speed (bytes/s; K and M are 1024-based)
+bld-dl https://host/big.mp4 --sha256 HEX -o b.mp4  # verify the finished file (64 hex chars); mismatch deletes it, exit 7
+bld-dl https://host/big.mp4 --retries 5 -o b.mp4   # tries per chunk, segment or small request (1-10, default 3)
 bld-dl --version                                # print the version
 ```
 
@@ -79,9 +81,9 @@ dl -f links.txt              # one link per line, # comments allowed; exit 1 if 
 dl search:"AI Microdrama" -n 5   # first 5 YouTube results (default 5)
 ```
 
-Large direct files and HLS streams are written to `FILE.part` and renamed to `FILE` only when complete, so a failed run never leaves a half file under the final name. For large direct files an interrupted run keeps `FILE.part` plus `FILE.part.state` (`TOTAL DONE`); running the same command again resumes from the last completed batch (`--no-resume` starts over). An interrupted HLS run likewise keeps `FILE.part` and `FILE.part.state` (`SEGMENTS AT BYTES`) and resumes at the saved segment. Each chunk or segment is tried up to 3 times (1 s, then 3 s pause). When the server answers 429 or 503, bld-dl waits as long as its `Retry-After` header asks (default 5 s, at most 60 s) and says so. Large direct files are streamed to disk in 256 KiB pieces, so memory stays flat whatever the file size. Progress lines show the average speed, e.g. `bld-dl: 20 / 26 MiB, 8.1 MB/s`.
+Large direct files and HLS streams are written to `FILE.part` and renamed to `FILE` only when complete, so a failed run never leaves a half file under the final name. For large direct files an interrupted run keeps `FILE.part` plus `FILE.part.state` (`TOTAL DONE`); running the same command again resumes from the last completed batch (`--no-resume` starts over). An interrupted HLS run likewise keeps `FILE.part` and `FILE.part.state` (`SEGMENTS AT BYTES`) and resumes at the saved segment. Each chunk, segment or small request is tried up to `--retries` times (default 3; pauses of 1 s, then 3 s). When the server answers 429 or 503, bld-dl waits as long as its `Retry-After` header asks (default 5 s, at most 60 s) and says so. Large direct files are streamed to disk in 256 KiB pieces, so memory stays flat whatever the file size. Progress lines show the average speed, e.g. `bld-dl: 20 / 26 MiB, 8.1 MB/s`.
 
-Exit codes: `0` ok, `1` network/HTTP/write error, `2` bad usage, `3` no media found, `4` not supported (DRM, SAMPLE-AES, live DASH, a bad AES key, or no `openssl`), `5` size cap hit, `6` ffmpeg missing or failed (separate files are kept).
+Exit codes: `0` ok, `1` network/HTTP/write error, `2` bad usage, `3` no media found, `4` not supported (DRM, SAMPLE-AES, live DASH, a bad AES key, or no `openssl`), `5` size cap hit, `6` ffmpeg missing or failed (separate files are kept), `7` `--sha256` mismatch (the output file is deleted).
 
 HLS output is MPEG-TS written in playlist order. Remux if you want MP4: `ffmpeg -i video.ts -c copy video.mp4`.
 

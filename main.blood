@@ -2,12 +2,12 @@
 /// Separate video and audio (DASH, HLS with an audio rendition, or `--audio URL`) are merged with `ffmpeg -c copy`.
 /// Not a yt-dlp replacement: no site extractors, no DRM (HLS AES-128 only, decrypted by openssl; no live DASH), no signature solving. `dl` falls back to yt-dlp.
 /// Subtitles (`--write-subs`, `--embed-subs`), metadata (`--write-info-json`, `--embed-metadata`) and a generic page extractor (JSON-LD, og:video, <video>) are built in.
-/// usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H "Name: value"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE] [--limit-rate RATE] [--audio AUDIO_URL] [--no-merge] [--keep-parts] [--merge-format mp4|mkv] [--write-subs] [--sub-langs LIST] [--embed-subs] [--write-info-json] [--embed-metadata]
+/// usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H "Name: value"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE] [--limit-rate RATE] [--sha256 HEX] [--retries N] [--audio AUDIO_URL] [--no-merge] [--keep-parts] [--merge-format mp4|mkv] [--write-subs] [--sub-langs LIST] [--embed-subs] [--write-info-json] [--embed-metadata]
 namespace blood_dl
 
 const MAX_BYTES: u64 = 1_073_741_824
 const CHUNK: u64 = 10_485_760
-const USAGE: str = "usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H \"Name: value\"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE] [--limit-rate RATE] [--audio AUDIO_URL] [--no-merge] [--keep-parts] [--merge-format mp4|mkv] [--write-subs] [--sub-langs LIST] [--embed-subs] [--write-info-json] [--embed-metadata] [--version]   (http:// or https://; LIST is comma separated, `all` or patterns like en.*; default en.*,en)"
+const USAGE: str = "usage: bld-dl URL [-o FILE] [-j N] [--list] [--no-page] [--no-resume] [-H \"Name: value\"] [--user-agent UA] [--referer URL] [--cookie STR] [--cookies FILE] [--limit-rate RATE] [--sha256 HEX] [--retries N] [--audio AUDIO_URL] [--no-merge] [--keep-parts] [--merge-format mp4|mkv] [--write-subs] [--sub-langs LIST] [--embed-subs] [--write-info-json] [--embed-metadata] [--version]   (http:// or https://; LIST is comma separated, `all` or patterns like en.*; default en.*,en)"
 const MAX_TOTAL: u64 = 8_589_934_592
 
 fn origin(base: str) -> str {
@@ -172,7 +172,7 @@ fn default_name(url: str, hls: bool) -> str {
     if name.is_empty() || !name.contains(".") { "video.mp4" } else { name }
 }
 
-const DEFAULT_UA: str = "Mozilla/5.0 (X11; Linux x86_64) bld-dl/0.5.1"
+const DEFAULT_UA: str = "Mozilla/5.0 (X11; Linux x86_64) bld-dl/0.6.0"
 
 /// One request header.
 pub struct Header { name: str, value: str }
@@ -180,8 +180,8 @@ pub struct Header { name: str, value: str }
 /// One cookie. An empty `domain` means "the host of the command-line URL only". `expires` is unix seconds, 0 for a session cookie.
 pub struct Cookie { name: str, value: str, domain: str, secure: bool, expires: i64 }
 
-/// Everything every request carries: extra headers, cookies, and the host of the command-line URL.
-pub struct Opts { headers: Vec<Header>, cookies: Vec<Cookie>, host: str }
+/// Everything every request carries: extra headers, cookies, the host of the command-line URL, and how many tries a chunk, segment or small request gets (`--retries`).
+pub struct Opts { headers: Vec<Header>, cookies: Vec<Cookie>, host: str, retries: u64 }
 
 fn lower(s: str) -> str {
     std.text.ascii_lower_str(s)
@@ -417,16 +417,16 @@ fn pause(attempt: u64) needs { std.sys.Clock } {
     if attempt > 1 { std.sys.Clock.sleep(std.time.millis(backoff_ms(attempt).to_i64())) }
 }
 
-/// Up to 3 tries with backoff; empty when the first two come back empty or fail, the third may fail loudly.
+/// Up to `o.retries` tries with backoff; empty when all but the last come back empty or fail, the last may fail loudly.
 fn fetch_seg(url: str, o: Opts) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { http.ClientError } {
     let n: u64 = 1
-    while n < 3 {
+    while n < o.retries {
         pause(n)
         let got: Vec<u8> = try { ok_bytes(url, o)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => [] }
         if !got.is_empty() { return got }
         n += 1
     }
-    pause(3)
+    pause(o.retries)
     ok_bytes(url, o)?
 }
 
@@ -478,13 +478,13 @@ fn fetch_range(url: str, a: u64, b: u64, o: Opts) -> http.ClientResponse needs {
 /// Writes straight from the response buffer (no extra copy), so peak memory is about one buffer per job.
 fn chunk_to(url: str, fd: std.os.Fd, a: u64, b: u64, o: Opts) -> u64 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { http.ClientError } {
     let n: u64 = 1
-    while n < 3 {
+    while n < o.retries {
         pause(n)
         let w: u64 = try { write_range(url, fd, a, b, o)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => 0 }
         if w > 0 { return w }
         n += 1
     }
-    pause(3)
+    pause(o.retries)
     write_range(url, fd, a, b, o)?
 }
 
@@ -779,6 +779,65 @@ fn have_openssl() -> bool needs { std.sys.Process } {
     let r = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
     let zero = std.sys.Exit.Code { code: 0 }
     r.status == zero
+}
+
+/// True for exactly 64 hex digits (either case), the form `--sha256` takes.
+pub fn valid_sha256(s: str) -> bool {
+    if s.len() != 64 { return false }
+    let i: u64 = 0
+    while i < 64 {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)) { return false }
+        i += 1
+    }
+    true
+}
+
+/// `--retries` value: 1 to 10, else none.
+pub fn parse_retries(s: str) -> Option<u64> {
+    let n = s.parse_u64() ?? 0
+    if n >= 1 && n <= 10 { Option.Some(n) } else { Option.None }
+}
+
+/// SHA-256 of a file as lower-case hex, by `openssl dgst -sha256 -r` (Blood has no audited SHA-256); "" when openssl or the file fails.
+fn sha256_file(path: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("openssl")
+    cmd.args.push("dgst")
+    cmd.args.push("-sha256")
+    cmd.args.push("-r")
+    cmd.args.push(path.clone())
+    let r = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return "" }
+    let zero = std.sys.Exit.Code { code: 0 }
+    if r.status != zero { return "" }
+    // output is `HEX *FILE`; cut at the first space (ASCII, so never inside a character)
+    let sp = r.stdout.find(" ") ?? r.stdout.len()
+    let hex = r.stdout[0..sp].clone()
+    if valid_sha256(hex) { lower(hex) } else { "" }
+}
+
+/// 0 when `path` hashes to `want`; on a mismatch the file is deleted and 7 is returned; 1 when the hash cannot be computed (file kept).
+fn verify_sha256(path: str, want: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let got = sha256_file(path)
+    if got.is_empty() {
+        std.sys.Stdio.eprintln("bld-dl: cannot compute sha256 of ${path} (needs openssl)")
+        return 1
+    }
+    let w = lower(want)
+    if got == w { return 0 }
+    rm_quiet(path)
+    std.sys.Stdio.eprintln("bld-dl: sha256 mismatch (expected ${w}, got ${got})")
+    7
+}
+
+/// `--sha256` check of the single output file a download noted; 0 when `want` is empty (option not given).
+fn check_sha(want: str, m: MergeOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if want.is_empty() { return 0 }
+    let name = rec_get(m.sink, "out")
+    if name.is_empty() {
+        std.sys.Stdio.eprintln("bld-dl: no single output file, cannot check --sha256")
+        return 1
+    }
+    verify_sha256(name, want)
 }
 
 /// AES-128-CBC decrypt (PKCS#7 padding) by `openssl enc -d`, through two temp files named after `tmp`; empty on any failure. The crypto is openssl's, not ours.
@@ -1610,7 +1669,7 @@ fn download(url: str, out: str, depth: u64, workers: u64, resume: bool, rate: u6
     let t0 = std.sys.Clock.now()
     let r = first_fetch(url, o)?
     let tries: u64 = 1
-    while (r.status == 429 || r.status == 503) && tries < 3 {
+    while (r.status == 429 || r.status == 503) && tries < o.retries {
         std.sys.Stdio.eprintln("bld-dl: HTTP ${r.status}, server asks to wait; retrying")
         wait_if_limited(r)
         r = first_fetch(url, o)?
@@ -2579,10 +2638,10 @@ pub fn lang3(l: str) -> str {
 /// A subtitle file that was written.
 pub struct SubFile { lang: str, file: str, url: str, ext: str }
 
-/// The body of `url` as text, "" after three tries (HTTP error, empty body, bad UTF-8).
+/// The body of `url` as text, "" after `o.retries` tries (HTTP error, empty body, bad UTF-8).
 fn fetch_text(url: str, o: Opts) -> str needs { http.Client, std.sys.Clock } {
     let n: u64 = 1
-    while n <= 3 {
+    while n <= o.retries {
         pause(n)
         let t: str = try {
             let r = fetch(url, o)?
@@ -2749,7 +2808,7 @@ pub fn info_json(i: Info, subs: Vec<SubFile>, embedded: bool, kept: bool, hs: Ve
     }
     f.push("\"subtitles\": [${join_str(items, ", ")}]")
     f.push("\"http_headers\": ${json_headers(hs)}")
-    f.push("\"bld_dl_version\": \"0.5.1\"")
+    f.push("\"bld_dl_version\": \"0.6.0\"")
     "{\n  ${join_str(f, ",\n  ")}\n}\n"
 }
 
@@ -2869,6 +2928,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     let hdrs: Vec<Header> = []
     let cookie_strs: Vec<str> = []
     let cookie_files: Vec<str> = []
+    let sha = ""
+    let retries: u64 = 3
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
@@ -2888,6 +2949,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             i += 1
         } else if a == "--audio" && i + 1 < args.len() {
             audio = args[i + 1].clone()
+            i += 1
+        } else if a == "--sha256" && i + 1 < args.len() {
+            if !valid_sha256(args[i + 1]) {
+                std.sys.Stdio.eprintln("bld-dl: bad --sha256 (want 64 hex characters): ${args[i + 1]}")
+                return 2
+            }
+            sha = args[i + 1].clone()
+            i += 1
+        } else if a == "--retries" && i + 1 < args.len() {
+            let pn = parse_retries(args[i + 1])
+            if pn.is_none() {
+                std.sys.Stdio.eprintln("bld-dl: bad --retries (want 1 to 10): ${args[i + 1]}")
+                return 2
+            }
+            retries = pn.unwrap_or(3)
             i += 1
         } else if a == "--no-merge" {
             no_merge = true
@@ -2939,7 +3015,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             cookie_files.push(args[i + 1].clone())
             i += 1
         } else if a == "--version" {
-            info = "bld-dl 0.5.1"
+            info = "bld-dl 0.6.0"
         } else if a == "-h" || a == "--help" {
             info = USAGE
         } else if a.starts_with("-") && a.len() > 1 {
@@ -2983,7 +3059,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         }
         cookies = join_cookies(cookies, parse_netscape(t.unwrap_or(""), now))
     }
-    let opts = Opts { headers: with_default_ua(hdrs), cookies: cookies, host: host_of(url) }
+    let opts = Opts { headers: with_default_ua(hdrs), cookies: cookies, host: host_of(url), retries: retries }
     try {
         // Client.Live refuses cleartext (RequestError.Insecure); ClientFetch allows it only for an http:// command-line URL.
         // https->http redirects stay refused (RedirectConfig.allow_https_downgrade = false).
@@ -2997,10 +3073,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                 let _chk2 = req_strict(audio, opts)?
                 let prc = download_pair(url, audio, if out.is_empty() { merge_name(url, mfmt) } else { out.clone() }, jobs, resume, rate, mut mo, opts)?
                 if prc != 0 { return prc }
+                let src = check_sha(sha, mo)
+                if src != 0 { return src }
                 return finish_job(url, mo, post, opts)?
             }
             let drc = download(url, out, if nopage { 1 } else { 0 }, jobs, resume, rate, mut mo, opts)?
             if drc != 0 { return drc }
+            let src2 = check_sha(sha, mo)
+            if src2 != 0 { return src2 }
             return finish_job(url, mo, post, opts)?
         }
     } catch {
@@ -3188,7 +3268,7 @@ test "user user-agent replaces the default, exactly one is sent" {
     let d = with_default_ua([])
     assert d.len() == 1
     assert d[0].value == DEFAULT_UA
-    assert DEFAULT_UA.ends_with("bld-dl/0.5.1")
+    assert DEFAULT_UA.ends_with("bld-dl/0.6.0")
     let u = with_default_ua(set_header(set_header([], "Accept", "*/*"), "User-Agent", "curl/8"))
     assert u.len() == 2
     assert u[0].name == "Accept"
